@@ -32,7 +32,8 @@ Suggested alerts. The thresholds are starting points, not measured from producti
 | Needs a human | `airlock_needs_human > 0` | Section 3. |
 | Checkpoints stopped | no `checkpoints_published` log line from the checkpointer for 5 min, or `checkpoint_error` lines (it has no metrics port) | Section 7. |
 | Gauges unreadable | `airlock_unknown_actions` is `NaN` | Database access from the gateway is broken. |
-| Denial spike | rate of `airlock_tool_calls_total{outcome="denied"}` by `code` | `LEDGER_UNAVAILABLE`: database or contention (section 9). `TOOL_UNVERIFIED`: a tool was quarantined (section 6). `AGENT_DISABLED`: someone pulled the kill switch. |
+| Busy | rate of `airlock_tool_calls_total{outcome="busy"}` | Overload: the intent transaction rolled back (lock or statement timeout, or the deadline passed while waiting). Nothing was sent or recorded; agents retry after `retry_after_ms`. Sustained busy means capacity (section 9). Check `airlock_ledger_lock_wait_seconds` and `airlock_budget_seconds`. |
+| Denial spike | rate of `airlock_tool_calls_total{outcome="denied"}` by `code` | `LEDGER_UNAVAILABLE`: the database is unreachable or failing. `TOOL_UNVERIFIED`: a tool was quarantined (section 6). `AGENT_DISABLED`: someone pulled the kill switch. |
 | Auth failures | rate of `airlock_auth_failures_total` | Token misuse or a broken issuer key. |
 | Latency | `airlock_added_latency_seconds` p99 per tool | Gateway overhead with the downstream wait excluded. Section 9 has measured values. |
 
@@ -50,7 +51,7 @@ The same list from SQL: `SELECT * FROM attention_queue('<tenant>');`
 | `outcome unknown, budget held` | The request may have reached the downstream system and the reconciler could not prove what happened: no same-key retry left (Stripe keeps keys about 24 hours, we use 23), no verify read, or "not found" before the horizon. | Look in the downstream system (Stripe dashboard: search metadata `airlock_action_id`, or the refund list for the payment). Record what you find through the operator path below. Do **not** ask the agent to retry: dedupe blocks it while the action is `unknown`, and that is intended. |
 | `partial effect` | The downstream call did part of the job (for example a multi-field update applied some fields). | Decide with the ticket owner. If it must be reverted, run a compensation (section 4). |
 | `compensation failed` | A compensation ran and did not succeed. | The original effect is still in place. Fix the cause and run the compensation again, or handle it by hand in the downstream system. |
-| `email unknown` / `email failed` | The outbox could not confirm sending. | In v1 there is no email provider and the outbox worker is not started in production, so these appear only in development. |
+| `email unknown` / `email failed` | The outbox could not confirm sending. A send that timed out after it left is `unknown`, never `failed`. | Check the provider for the message id (the action id). In v1 no provider is wired in: without a relay, `email_send` is not offered and is denied with `TOOL_UNAVAILABLE`. So these appear only in development. |
 
 Settling an `unknown` by hand: there is no CLI for it yet. A human-recorded outcome needs a proof
 string, and `unknown → failed` is refused by a trigger without one. Use the owner role:
@@ -170,8 +171,12 @@ statements hit the 2 s statement ceiling:
   In the 20-agent run all 13 settled as `succeeded` by same-key retry, with no duplicate refund and exact
   budget accounting.
 
-So: one tenant can do roughly 50–60 gateway calls per second on this hardware. Plan for that until the
-ledger append is restructured (ADR-0020).
+So: one tenant can do roughly 50–60 gateway calls per second on this hardware.
+
+After batched appends (ADR-0020), one gateway process saturates at about 42 calls/s on a slower day for
+this machine. The limit is the gateway's CPU, mostly I/O work, not the ledger lock. Overload now returns
+`busy` (retryable, nothing recorded) instead of a denial. Three gateway processes reached 60–64 calls/s
+in an experiment; the next limit was a single budget row shared by every agent.
 
 ## 10. Keys
 

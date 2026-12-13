@@ -27,6 +27,8 @@ authenticate → resolve tool (pinned) → validate args → load resource facts
 
 Steps 7 to 8 for a permit, and steps 9 for a permit without approval, can share one transaction (reserve, decide, authorize, claim). That saves a commit and does not change the ordering guarantee, because nothing is dispatched until the commit returns.
 
+As built (ADR-0020), the shared intent transaction runs: authority locks, subject, identity locks, action insert (with the facts snapshot), claim (`dispatched`), budget reserve last, then every ledger event of the transaction in one `ledger_append_many` just before COMMIT. If it rolls back because of contention (lock or statement timeout, deadlock, or the deadline passing inside it), the result is `busy`: retryable, with nothing dispatched, reserved or recorded.
+
 ## Approval handling
 
 `approval_required` returns at once with a pending handle. The tool result for the agent is an ordinary `complete` result:
@@ -48,7 +50,9 @@ After approval, a dispatcher job claims the action. It re-runs steps 3, 5, 6, 7 
 | Args fail schema or contain unknown keys | deny | no |
 | Resource lookup fails or times out | deny | no |
 | Cedar error, bad policy, policy missing | deny | no |
-| Decision-path deadline exceeded (before intent commit) | deny | no |
+| Decision-path deadline exceeded before the intent transaction | deny (`DECISION_TIMEOUT`) | no |
+| Contention inside the intent transaction (lock or statement timeout, deadlock, deadline) | `busy`, retryable; nothing recorded, so a retry is not a duplicate | no |
+| Email tool without a mail relay | deny (`TOOL_UNAVAILABLE`), not listed | no |
 | Postgres unavailable at any step up to intent | deny | no |
 | Intent commit fails | deny, no call | no |
 | Timeout or crash **after** intent commit | `unknown` | maybe |

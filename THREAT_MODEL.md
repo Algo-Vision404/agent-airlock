@@ -125,7 +125,7 @@ State these plainly to users.
 14. **Stolen tokens work until expiry** (5 minutes at most) because tokens are not sender-constrained. Keeping tokens out of the model's context is the host's job, and the gateway cannot verify it.
 15. **Event-initiated volume.** Forced approvals stop a ticket spammer from moving money or sending email, but can flood approvers.
 13. **Erasure covers our side only.** Downstream systems keep their own copies.
-16. **One tenant's calls serialize on its ledger head.** Measured at about 55 calls/s per tenant on a laptop (ADR-0020). Past that, calls are denied before dispatch or, after dispatch, left for the reconciler. Both are safe, but it is a capacity limit.
+16. **Capacity is limited, and overload is visible to agents.** One gateway process saturated at about 42 calls/s on a laptop; three reached 60–64 (ADR-0020). Each tenant's ledger head and each shared budget row is a serialization point. Past saturation, calls return `busy` before dispatch (nothing recorded, safe to retry). After dispatch, a call whose outcome could not be recorded is left for the reconciler. Both are safe, but agents must handle `busy`, and a caller that never retries loses work.
 17. **A restore from backup forgets actions that really happened.** Dedupe cannot see actions dispatched after the restore point. The gateway must stay stopped until that window is reconciled by hand (runbook section 8).
 
 ## 7. Mapping to the required adversarial tests
