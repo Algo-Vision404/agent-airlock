@@ -19,6 +19,7 @@ const sts = await pair();
 const host = await pair();
 const agent = await pair();
 const idp = await pair();
+const approverIdp = await pair();
 const keyA = `key-${hex(12)}`;
 const keyB = `key-${hex(12)}`;
 const keyService = `key-${hex(12)}`;
@@ -28,6 +29,9 @@ const lines = {
   AIRLOCK_APP_DB_PASSWORD: hex(16),
   AIRLOCK_VERIFIER_DB_PASSWORD: hex(16),
   AIRLOCK_STS_DB_PASSWORD: hex(16),
+  AIRLOCK_APPROVER_DB_PASSWORD: hex(16),
+  AIRLOCK_APPROVALS_URL: 'http://127.0.0.1:8082',
+  AIRLOCK_SLACK_SIGNING_SECRET: hex(16),
   AIRLOCK_TOKEN_ISSUER: 'https://sts.airlock.local',
   AIRLOCK_STS_TOKEN_ENDPOINT: 'http://127.0.0.1:8081/oauth/token',
   AIRLOCK_TOKEN_AUDIENCE: 'https://gateway.airlock.local',
@@ -42,6 +46,9 @@ const lines = {
   AIRLOCK_DEV_AGENT_PRIVATE_JWK: agent.priv,
   AIRLOCK_DEV_IDP_PUBLIC_JWK: idp.pub,
   AIRLOCK_DEV_IDP_PRIVATE_JWK: idp.priv,
+  // Dev only: the approver identity provider, used by pnpm smoke to sign in as the seeded approver.
+  AIRLOCK_DEV_APPROVER_IDP_PUBLIC_JWK: approverIdp.pub,
+  AIRLOCK_DEV_APPROVER_IDP_PRIVATE_JWK: approverIdp.priv,
   AIRLOCK_PSEUDONYM_KEY: hex(32),
   AIRLOCK_LOCAL_WRAP_KEY: hex(32),
   MOCK_KEY_A: keyA,

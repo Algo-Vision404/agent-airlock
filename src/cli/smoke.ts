@@ -35,18 +35,61 @@ const results = {
   refund_1501_same_payment: await call('refund_create', refund(1501)),
   refund_over_lead_limit: await call('refund_create', { ...refund(3500), payment_id: 'pay_a1' }),
 };
+// Approve the pending refund out of band, as the seeded approver on the web page, then wait for dispatch.
+const pendingId = await (async () => {
+  const client = new Client({ name: 'smoke', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  try {
+    const r = (await client.callTool({ name: 'refund_create', arguments: refund(1501) })) as { structuredContent?: Record<string, unknown> };
+    return String(r.structuredContent?.['action_id'] ?? '');
+  } finally {
+    await client.close();
+  }
+})();
+const approvals = process.env['AIRLOCK_APPROVALS_URL'] ?? 'http://127.0.0.1:8082';
+const { importJWK, SignJWT } = await import('jose');
+const now = Math.floor(Date.now() / 1000);
+const idToken = await new SignJWT({}).setProtectedHeader({ alg: 'EdDSA', kid: 'dev-approver-idp' }).setIssuer('https://login.airlock.local')
+  .setSubject('approver@local').setAudience('airlock-approvals').setIssuedAt(now).setExpirationTime(now + 300)
+  .sign(await importJWK(JSON.parse(process.env['AIRLOCK_DEV_APPROVER_IDP_PRIVATE_JWK'] ?? '{}'), 'EdDSA'));
+const login = await fetch(`${approvals}/login`, {
+  method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: approvals },
+  body: new URLSearchParams({ tenant: 't-a', id_token: idToken }).toString(),
+});
+const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+const list = await (await fetch(`${approvals}/approvals`, { headers: { cookie } })).text();
+const approvalId = [...list.matchAll(/\/approvals\/([0-9a-f-]{36})/g)].map((m) => m[1]!).at(-1) ?? '';
+const page = await (await fetch(`${approvals}/approvals/${approvalId}`, { headers: { cookie } })).text();
+const csrf = /name="csrf" value="([^"]+)"/.exec(page)?.[1] ?? '';
+const decided = await fetch(`${approvals}/approvals/${approvalId}/decision`, {
+  method: 'POST', headers: { cookie, origin: approvals, 'content-type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({ csrf, decision: 'approve' }).toString(),
+});
+let finalState = `approve http ${decided.status}`;
+for (let i = 0; i < 20 && decided.ok; i++) {
+  await new Promise((r) => setTimeout(r, 500));
+  const client = new Client({ name: 'smoke', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+  const raw = (await client.callTool({ name: 'airlock_action_status', arguments: { action_id: pendingId } })) as { structuredContent?: Record<string, unknown> };
+  await client.close();
+  finalState = String(raw.structuredContent?.['state'] ?? finalState);
+  if (finalState === 'succeeded') break;
+}
+(results as Record<string, unknown>)['approved_via_web_then_dispatched'] = { decision: finalState };
+
 console.log(JSON.stringify(results, null, 2));
-const expected: Record<keyof typeof results, string> = {
+const expected: Record<string, string> = {
+  approved_via_web_then_dispatched: 'succeeded',
   own_ticket: 'permit',
   other_tenant_ticket: 'RESOURCE_UNAVAILABLE',
   invented_argument: 'ARGS_INVALID',
   refund_1500: 'permit',
   same_refund_again: 'duplicate',
-  refund_1501_same_payment: 'APPROVAL_UNSUPPORTED',
+  refund_1501_same_payment: 'approval_required',
   refund_over_lead_limit: 'LIMIT_EXCEEDED',
 };
 const bad = Object.entries(expected).filter(([k, v]) => {
-  const r = results[k as keyof typeof results] as { decision: string; code?: string };
+  const r = (results as unknown as Record<string, { decision: string; code?: string }>)[k]!;
   return r.code !== v && r.decision !== v;
 });
 if (bad.length) console.error('unexpected:', bad.map(([k]) => k).join(', '));

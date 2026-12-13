@@ -60,6 +60,17 @@ services:
     depends_on:
       seed: { condition: service_completed_successfully }
 
+  approver:
+    <<: *app
+    command: ["pnpm", "exec", "tsx", "src/approver-main.ts"]
+    environment:
+      AIRLOCK_ENV: development
+      PORT: "8082"
+      AIRLOCK_APPROVER_DATABASE_URL: postgres://airlock_approver:${AIRLOCK_APPROVER_DB_PASSWORD}@postgres:5432/airlock
+    ports: ["127.0.0.1:8082:8082"]
+    depends_on:
+      seed: { condition: service_completed_successfully }
+
   gateway:
     <<: *app
     environment:
