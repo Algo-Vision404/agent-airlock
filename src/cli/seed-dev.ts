@@ -9,6 +9,7 @@ import { contractJsonSchema, getContract } from '../contracts.js';
 import { createPool } from '../db.js';
 import { hashUpstreamDefinition, registerTool, type RegisterToolSpec } from '../registry.js';
 import { EnvSecretProvider } from '../secrets.js';
+import { OUTBOX_TOOL } from '../recovery.js';
 
 function need(name: string): string {
   const v = process.env[name];
@@ -21,7 +22,7 @@ function need(name: string): string {
 const pool = createPool({ url: need('AIRLOCK_OWNER_DATABASE_URL'), statementTimeoutMs: 10_000 });
 const ticketingUrl = need('MOCK_TICKETING_URL');
 const billingUrl = need('MOCK_BILLING_URL');
-const TOOLS = ['ticket_get', 'payment_get', 'refund_create'];
+const TOOLS = ['ticket_get', 'payment_get', 'refund_create', 'ticket_update', 'email_send'];
 
 export const DEV_POLICY = `
 permit (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"ticket_get");
@@ -32,6 +33,8 @@ permit (principal, action == Airlock::Action::"invoke_unattended", resource == A
   when { context.args has amount_minor && context.args.amount_minor <= 2000 };
 forbid (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"refund_create")
   when { context.args has reason && context.args.reason == "fraudulent" };
+permit (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"ticket_update");
+permit (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"email_send");
 `;
 
 for (const n of ['a', 'b'] as const) {
@@ -83,14 +86,16 @@ for (const tenant of ['t-a', 't-b']) {
   );
 }
 await pool.query(
-  `INSERT INTO tool_servers(id, kind, endpoint, credential_ref) VALUES ('ticketing','mcp',$1,'srv-ticketing'), ('billing','mcp',$2,'srv-billing')
+  `INSERT INTO tool_servers(id, kind, endpoint, credential_ref) VALUES ('ticketing','mcp',$1,'srv-ticketing'), ('billing','mcp',$2,'srv-billing'),
+     ('outbox','native','native:outbox','outbox')
    ON CONFLICT (id) DO UPDATE SET endpoint = EXCLUDED.endpoint`,
   [ticketingUrl, billingUrl],
 );
 await pool.query(
   `INSERT INTO downstream_accounts(tenant_id, server_id, account_ref, credential_ref) VALUES
      ('t-a','ticketing','acct-a','cred-a'), ('t-b','ticketing','acct-b','cred-b'),
-     ('t-a','billing','acct-a','cred-a'), ('t-b','billing','acct-b','cred-b') ON CONFLICT DO NOTHING`,
+     ('t-a','billing','acct-a','cred-a'), ('t-b','billing','acct-b','cred-b'),
+     ('t-a','outbox','outbox','outbox'), ('t-b','outbox','outbox','outbox') ON CONFLICT DO NOTHING`,
 );
 
 const secrets = new EnvSecretProvider();
@@ -113,9 +118,31 @@ await reg('ticketing', 'ticket_get', 'ticket_get.v1', { category: 'ticket' });
 await reg('billing', 'payment_get', 'payment_get.v1', { category: 'money' });
 await reg('billing', 'refund_create', 'refund_create.v1', {
   risk: 'irreversible', category: 'money', identityFields: ['/payment_id'], dedupeMode: 'effect',
-  reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection'] },
   approvalRole: 'refund_approver',
+  reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection', 'key_lookup_after_horizon'], key_retention_seconds: 82_800, horizon_seconds: 120 },
 });
+await reg('ticketing', 'ticket_update', 'ticket_update.v1', {
+  risk: 'compensable', category: 'ticket', identityFields: ['/ticket_id', 'keys:'], dedupeMode: 'unresolved',
+  reconciliationSpec: { idempotency_support: 'read_to_verify', non_execution_proof: ['explicit_rejection', 'fenced'], horizon_seconds: 60, reports_partial: true },
+  recoverySpec: {
+    compensating_tool: 'ticket_update',
+    arg_mapping: { ticket_id: { from: 'args:/ticket_id' }, status: { from: 'before:/status', when: 'applied:/status' }, priority: { from: 'before:/priority', when: 'applied:/priority' } },
+    preconditions: [{ live: 'live:/updated_at', equals: 'result:/updated_at' }],
+    window_seconds: 86_400,
+    residual_effects: ['The customer may already have been notified of the change.', 'Ticket history shows both the change and its compensation.'],
+  },
+});
+if (!(await pool.query(`SELECT 1 FROM tool_definitions WHERE gateway_name = 'email_send'`)).rowCount) {
+  await registerTool(pool, {
+    serverId: 'outbox', name: 'email_send', gatewayName: 'email_send', inputSchema: contractJsonSchema(getContract('email_send.v1')!),
+    description: OUTBOX_TOOL.description ?? '', upstreamHash: hashUpstreamDefinition(OUTBOX_TOOL), contractId: 'email_send.v1',
+    risk: 'compensable', category: 'email', acceptedBy: 'dev-seed', identityFields: ['/ticket_id', 'facts:subject'], dedupeMode: 'effect',
+    reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection'], key_retention_seconds: 10 ** 9 },
+    recoverySpec: { compensating_tool: 'airlock:outbox_cancel', arg_mapping: {}, preconditions: [], window_seconds: 3600,
+      residual_effects: ['None if cancelled before the hold ends. Once sent, an email cannot be recalled.'] },
+    approvalRole: 'email_approver',
+  });
+}
 
 for (const tenant of ['t-a', 't-b']) {
   const active = await pool.query(`SELECT 1 FROM policy_sets WHERE tenant_id = $1 AND active`, [tenant]);

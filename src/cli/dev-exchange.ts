@@ -30,7 +30,7 @@ const form = new URLSearchParams({
   subject_token: await sign({ roles: [role] }, await key('AIRLOCK_DEV_IDP_PRIVATE_JWK'), 'https://idp.airlock.local', `dev-user-${role}`, 'airlock-sts', 3600, 'dev-idp'),
   subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
   audience: env('AIRLOCK_TOKEN_AUDIENCE'),
-  scope: (scope.length ? scope : ['ticket_get', 'payment_get', 'refund_create']).join(' '),
+  scope: (scope.length ? scope : ['ticket_get', 'payment_get', 'refund_create', 'ticket_update', 'email_send']).join(' '),
   airlock_template: 'support',
   airlock_task_ref: taskRef,
 });

@@ -58,6 +58,8 @@ const lines = {
   AIRLOCK_SECRET_SRV_BILLING: keyService,
   AIRLOCK_SECRET_CRED_A: keyA,
   AIRLOCK_SECRET_CRED_B: keyB,
+  AIRLOCK_SECRET_OUTBOX: 'local',
+  AIRLOCK_EMAIL_HOLD_SECONDS: '5',
 };
 writeFileSync('.env', Object.entries(lines).map(([k, v]) => `${k}='${v}'`).join('\n') + '\n', { mode: 0o600 });
 console.log('wrote .env');

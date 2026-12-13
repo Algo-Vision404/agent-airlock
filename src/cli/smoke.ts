@@ -24,7 +24,9 @@ async function call(name: string, args: Record<string, unknown>) {
     await client.close();
   }
 }
-const refund = (amount_minor: number) => ({ payment_id: 'pay_a1', amount_minor, currency: 'USD', reason: 'requested_by_customer' });
+// a payment no earlier run has touched (the mock seeds pay_s0..pay_s199)
+const paymentId = `pay_s${Math.floor(Math.random() * 200)}`;
+const refund = (amount_minor: number) => ({ payment_id: paymentId, amount_minor, currency: 'USD', reason: 'requested_by_customer' });
 
 const results = {
   own_ticket: await call('ticket_get', { ticket_id: '1' }),
@@ -33,7 +35,10 @@ const results = {
   refund_1500: await call('refund_create', refund(1500)),
   same_refund_again: await call('refund_create', refund(1500)),
   refund_1501_same_payment: await call('refund_create', refund(1501)),
-  refund_over_lead_limit: await call('refund_create', { ...refund(3500), payment_id: 'pay_a1' }),
+  refund_over_lead_limit: await call('refund_create', refund(3500)),
+  ticket_set_pending: await call('ticket_update', { ticket_id: '1', status: 'pending' }),
+  email_to_requester_queued: await call('email_send', { ticket_id: '1', subject: 'Your refund', body: 'It is on its way.' }),
+  email_with_recipient_arg: await call('email_send', { ticket_id: '1', subject: 'x', body: 'y', to: 'someone@evil.example' }),
 };
 // Approve the pending refund out of band, as the seeded approver on the web page, then wait for dispatch.
 const pendingId = await (async () => {
@@ -80,6 +85,9 @@ for (let i = 0; i < 20 && decided.ok; i++) {
 console.log(JSON.stringify(results, null, 2));
 const expected: Record<string, string> = {
   approved_via_web_then_dispatched: 'succeeded',
+  ticket_set_pending: 'permit',
+  email_to_requester_queued: 'permit',
+  email_with_recipient_arg: 'ARGS_INVALID',
   own_ticket: 'permit',
   other_tenant_ticket: 'RESOURCE_UNAVAILABLE',
   invented_argument: 'ARGS_INVALID',
