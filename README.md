@@ -2,7 +2,7 @@
 
 Runtime authority gateway between AI agents and the tools they call.
 
-Status: **Phase 3 (approvals) complete, awaiting review.** Out-of-band approvals on a web page and in Slack, bound to one action, single use, expiring, re-checked before dispatch. Writes run against mocks only.
+Status: **Phase 4 (recovery) complete, awaiting review.** Outcome reconciliation with recorded proofs, compensation as its own action, email through a held outbox, and native Stripe and Zendesk connectors (tested against mocks of their documented APIs; live sandbox tests exist but need credentials).
 
 ## Run it
 
@@ -43,5 +43,7 @@ The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamabl
 | `src/approvals.ts` | Binding hash, display snapshot, dispatcher with re-checks, status and repeat tools |
 | `src/approver.ts` | Approver service: web page and Slack interactions |
 | `src/slack.ts` | Slack message blocks, notifier, request signature verification |
+| `src/recovery.ts` | Reconciler, compensator, email outbox connector and worker |
+| `src/connectors/` | Stripe and Zendesk REST connectors, endpoint router |
 | `src/admin.ts` | Control plane: policy activation, kill switch, tenant halt, shadow mode, budgets |
 | `src/mocks/` | Mock ticketing and billing MCP servers with fault injection |
