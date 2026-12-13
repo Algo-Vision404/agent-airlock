@@ -6,6 +6,7 @@ import { createGatewayServer } from './http.js';
 import { createGatewayHandler } from './mcp.js';
 import { OutboxWorker, Reconciler } from './recovery.js';
 import { SlackNotifier } from './slack.js';
+import { createMetricsServer } from './metrics.js';
 
 const cfg = await loadConfig();
 
@@ -13,7 +14,7 @@ const cfg = await loadConfig();
 const log = (event: string, fields: Record<string, unknown>) =>
   process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), event, ...fields })}\n`);
 
-const { deps, pool } = buildDeps(cfg, (step, info) => log('pipeline_error', { step, name: info.name, code: info.code }));
+const { deps, pool, metrics } = buildDeps(cfg, (step, info) => log('pipeline_error', { step, name: info.name, code: info.code }));
 
 // Slack is optional. Channels per tenant come from AIRLOCK_SLACK_CHANNELS, e.g. {"t-a":"C0123"}.
 const slackToken = process.env['AIRLOCK_SLACK_BOT_TOKEN'];
@@ -31,12 +32,18 @@ const reconciler = new Reconciler(deps, {
   maxAttempts: 20,
   batch: 20,
 });
-reconciler.start(2000);
+// reconciler loop with metrics (instead of reconciler.start, to count results)
+let reconTimer: NodeJS.Timeout | undefined;
+const reconTick = async () => {
+  for (const r of await reconciler.runOnce().catch(() => [])) metrics.reconciled.inc({ result: r.result, proof: r.proof ?? '' });
+  reconTimer = setTimeout(reconTick, 2000);
+};
+reconTimer = setTimeout(reconTick, 2000);
 let outboxTimer: NodeJS.Timeout | undefined;
 if (cfg.env === 'development') {
   const outbox = new OutboxWorker(deps, new DevLogRelay());
   const tick = async () => {
-    await outbox.runOnce().catch(() => []);
+    for (const r of await outbox.runOnce().catch(() => [])) metrics.outbox.inc({ result: r.result });
     outboxTimer = setTimeout(tick, 1000);
   };
   outboxTimer = setTimeout(tick, 1000);
@@ -48,15 +55,23 @@ const server = createGatewayServer({
   handler,
   verifier: new TokenVerifier({ issuer: cfg.tokenIssuer, audience: cfg.tokenAudience, key: cfg.tokenPublicKey }),
   pool,
-  onAuthFailure: (reason) => log('auth_failure', { reason }),
+  onAuthFailure: (reason) => {
+    metrics.authFailures.inc({ reason });
+    log('auth_failure', { reason });
+  },
 });
 
 server.listen(cfg.port, () => log('listening', { port: cfg.port, env: cfg.env }));
+// Metrics on their own port. Not authenticated: expose it only on an internal network.
+const metricsPort = Number(process.env['AIRLOCK_METRICS_PORT'] ?? 9464);
+const metricsServer = createMetricsServer(metrics);
+metricsServer.listen(metricsPort, () => log('metrics_listening', { port: metricsPort }));
 
 const stop = () => {
   log('stopping', {});
   dispatcher.stop();
-  reconciler.stop();
+  if (reconTimer) clearTimeout(reconTimer);
+  metricsServer.close();
   if (outboxTimer) clearTimeout(outboxTimer);
   server.close(() => void pool.end().then(() => process.exit(0)));
   setTimeout(() => process.exit(1), 10_000).unref();
