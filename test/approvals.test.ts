@@ -156,6 +156,26 @@ describe('approval_required returns at once with a handle; nothing is sent', () 
 // ------------------------------------------------------------------ the web page
 
 describe('web approval', () => {
+  // Regression: with `Referrer-Policy: no-referrer` real browsers post forms with `Origin: null`, so every
+  // sign-in and decision from a browser was refused as Forbidden. Tests had set Origin by hand.
+  it('serves a referrer policy under which browsers send the real Origin on form posts', async () => {
+    const page = await getPage(undefined, '/login');
+    expect(page.headers.get('referrer-policy')).toBe('same-origin');
+  });
+
+  it('accepts a browser-style sign-in and refuses an opaque (null) origin', async () => {
+    const post = (headers: Record<string, string>, idToken: string) =>
+      fetch(`${w.approver.url}/login`, {
+        method: 'POST', redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
+        body: new URLSearchParams({ tenant: 't-a', id_token: idToken }).toString(),
+      });
+    const browser = { origin: 'http://approvals.test', 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'navigate' };
+    expect((await post(browser, await w.approver.idToken('alice@corp'))).status).toBe(303);
+    expect((await post({ ...browser, origin: 'null' }, await w.approver.idToken('alice@corp'))).status).toBe(403);
+    expect((await post({ ...browser, 'sec-fetch-site': 'cross-site' }, await w.approver.idToken('alice@corp'))).status).toBe(403);
+  });
+
   it('shows the exact normalized arguments, escaped, with security headers', async () => {
     const pid = freshPayment();
     w.billing.payments.get(pid)!.customer_email = '<script>alert(1)</script>@example.com';

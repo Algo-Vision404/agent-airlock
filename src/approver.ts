@@ -73,7 +73,9 @@ export function createApproverServer(o: ApproverOptions): Server {
     'cache-control': 'no-store',
     'content-security-policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
+    // Not 'no-referrer': with it, browsers send `Origin: null` on same-site form posts, which the origin
+    // check must refuse. 'same-origin' still keeps approval URLs from leaking to other sites.
+    'referrer-policy': 'same-origin',
     'x-frame-options': 'DENY',
   };
   const page = (res: ServerResponse, status: number, title: string, body: string, extra: Record<string, string> = {}) =>
@@ -106,10 +108,12 @@ export function createApproverServer(o: ApproverOptions): Server {
   /** Cross-site requests cannot carry our SameSite=Strict cookie; these checks make that explicit. */
   function sameOrigin(req: IncomingMessage): boolean {
     const o2 = req.headers['origin'];
-    if (typeof o2 === 'string' && o2 !== origin) return false;
     const site = req.headers['sec-fetch-site'];
-    if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') return false;
-    return true;
+    let why: string | undefined;
+    if (typeof o2 === 'string' && o2 !== origin) why = o2 === 'null' ? 'origin_null' : 'origin_mismatch';
+    else if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') why = 'cross_site';
+    if (why) log('approver_request_refused', { reason: why, path: (req.url ?? '').split('?')[0] ?? '' });
+    return !why;
   }
 
   async function login(req: IncomingMessage, res: ServerResponse) {
