@@ -102,12 +102,11 @@ export class Metrics {
   readonly authFailures = new Counter('airlock_auth_failures_total', 'Rejected bearer tokens by reason');
   readonly reconciled = new Counter('airlock_reconciled_total', 'Reconciler results by result and proof');
   readonly outbox = new Counter('airlock_outbox_total', 'Outbox send results');
-  readonly checkpoints = new Counter('airlock_checkpoints_total', 'Checkpoints published');
 
   constructor(private readonly gaugePool?: Pool) {}
 
   async render(): Promise<string> {
-    const parts = [this.decisions, this.added, this.downstream, this.authFailures, this.reconciled, this.outbox, this.checkpoints].map((m) => m.render());
+    const parts = [this.decisions, this.added, this.downstream, this.authFailures, this.reconciled, this.outbox].map((m) => m.render());
     // State gauges read from the database at scrape time. A failed read shows as NaN, not as zero.
     const names = ['unknown_actions', 'stuck_dispatched', 'needs_human', 'pending_approvals', 'oldest_unknown_seconds', 'emails_held', 'reserved_minor_total'];
     let values = new Map<string, number>();
