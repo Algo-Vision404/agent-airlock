@@ -2,7 +2,7 @@
 
 Runtime authority gateway between AI agents and the tools they call.
 
-Status: **Phase 4 (recovery) complete, awaiting review.** Outcome reconciliation with recorded proofs, compensation as its own action, email through a held outbox, and native Stripe and Zendesk connectors (tested against mocks of their documented APIs; live sandbox tests exist but need credentials).
+Status: **Phase 5 (operate) complete, awaiting review.** Signed ledger checkpoints and a verification CLI, Prometheus metrics, an action timeline and attention list for humans, a load test, and a [runbook](docs/RUNBOOK.md). Added latency is measured and **above the 50 ms p99 target** ([ADR-0020](docs/decisions/0020-latency-measured.md)).
 
 ## Run it
 
@@ -14,9 +14,11 @@ pnpm dev:env          # writes .env with throwaway keys (gitignored, never commi
 docker compose up -d --build --wait
 pnpm smoke            # real token exchange, then reads, refunds, duplicate, approval and limit cases
 pnpm test             # Testcontainers starts its own Postgres
+pnpm load 20 30       # 20 agents for 30 s; client and gateway-measured latency per tool
+docker compose run --rm verify   # verify every tenant's chain, checkpoints and projections
 ```
 
-The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamable HTTP). The token service listens on `127.0.0.1:8081/oauth/token`, the approver web page on `127.0.0.1:8082/approvals`. `pnpm dev:exchange a support_lead <task-ref>` plays the trusted host and prints a gateway token. `pnpm dev:token a` signs one directly, skipping the exchange (dev only).
+The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamable HTTP). The token service listens on `127.0.0.1:8081/oauth/token`, the approver web page on `127.0.0.1:8082/approvals` (timeline at `/actions`, things that need a human at `/attention`), metrics on `127.0.0.1:9464/metrics`. `pnpm dev:exchange a support_lead <task-ref>` plays the trusted host and prints a gateway token. `pnpm dev:token a` signs one directly, skipping the exchange (dev only).
 
 ## Design
 
@@ -25,6 +27,7 @@ The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamabl
 - [Request pipeline and fail-closed matrix](docs/design/pipeline.md)
 - [Schema](docs/design/schema.md)
 - [Open questions](docs/design/open-questions.md)
+- [Runbook](docs/RUNBOOK.md)
 - Decision records: [docs/decisions](docs/decisions)
 
 ## Layout
@@ -47,3 +50,6 @@ The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamabl
 | `src/connectors/` | Stripe and Zendesk REST connectors, endpoint router |
 | `src/admin.ts` | Control plane: policy activation, kill switch, tenant halt, shadow mode, budgets |
 | `src/mocks/` | Mock ticketing and billing MCP servers with fault injection |
+| `src/checkpoints.ts`, `src/checkpointer-main.ts` | Checkpoint signing and storage (local stand-ins), the signer process, tenant verification |
+| `src/metrics.ts` | Counters, histograms and database gauges; the separate metrics listener |
+| `src/cli/` | Migrate, seed, dev tokens, smoke, load, verify, compensate |
