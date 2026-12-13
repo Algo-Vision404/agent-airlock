@@ -1,0 +1,129 @@
+# Agent Airlock: Threat Model (Phase 0)
+
+Status: draft for review. No code exists yet. Every row marked **Test** names a test that must fail before the feature exists and pass after.
+
+## 1. Scope
+
+Airlock sits between an AI agent (MCP client) and downstream tools. v1 wedge: customer support agents doing refunds (billing), ticket changes (ticketing) and customer email.
+
+In scope: the gateway, its Postgres, the approver surface, the checkpoint signer, connectors to downstream systems.
+Out of scope for v1: A2A, multi-hop delegation, shadow-agent discovery, ML risk scoring, stdio interception, compliance packs.
+
+## 2. Assets (what an attacker wants)
+
+| Asset | Why it matters |
+|---|---|
+| Downstream credentials (Stripe keys, Zendesk tokens, mail relay) | Holding them is full authority over the tenant's systems. |
+| Money (refund budget) | Direct financial loss. |
+| Customer data and customer-facing messages | Privacy breach, brand harm, irreversible once sent. |
+| Ledger integrity | The evidence that the other controls worked. |
+| Policy and tool-definition integrity | Controls what is permitted. |
+| Approver authority | Lets a human say yes to a risky action. |
+| Availability of the decision path | Fail closed means an outage stops agents, not that it opens the gate. |
+
+## 3. Actors and trust
+
+| Actor | Trust | Notes |
+|---|---|---|
+| Agent (LLM plus its client) | **Untrusted.** Assume it is adversarial or manipulated. | Holds only an Airlock token. Everything it sends is hostile input. |
+| End customer / ticket author | Untrusted | Their text reaches the agent, so it is a prompt-injection source. |
+| Downstream tool server (3rd-party MCP server) | Untrusted for content, trusted for the action it was configured to perform | Descriptions and results are data. |
+| Downstream first-party APIs (Stripe, Zendesk) | Trusted to enforce their own auth and idempotency | Responses are still validated. |
+| Approver (human) | Trusted within their tenant role | Authenticates separately. Can be tricked by what they are shown. |
+| Tenant admin / policy author | Trusted for their tenant, audited | Can widen authority, so policy changes are ledger events. |
+| Airlock operator / DBA | **Partially trusted.** Must not be able to silently rewrite history. | Mitigated by external signed checkpoints. Not eliminated. |
+| Gateway process | Trusted. Compromise equals downstream authority. | Least-privilege credentials, no secrets in DB. |
+
+## 4. Trust boundaries
+
+```
+ Agent client ──(Airlock bearer token, MCP 2026-07-28 over HTTPS)──▶ [B1] MCP front door
+                                                                       │ authenticate, resolve, validate, facts, policy,
+                                                                       │ reserve, approval gate, intent, dispatch, outcome
+                                         Postgres (ledger, actions, budgets, approvals, jobs) ◀─[B2]
+                                                                       │
+ Approver browser / Slack ──(separate IdP, separate listener)──▶ [B3] Approver surface ──▶ same Postgres
+                                                                       │
+                                 per-tenant downstream credentials ──▶ [B4] Connectors ──▶ Stripe / Zendesk / Mail / mock MCP servers
+ Checkpoint signer (own key, own role) ──reads head──▶ Postgres;  writes signed head ──▶ [B5] external append-only store
+```
+
+- **B1**: everything inbound is hostile until authenticated and validated.
+- **B3**: a different process, port, token audience and identity provider from B1. The agent's token must be useless there.
+- **B4**: the agent's token never crosses this boundary. Credentials are resolved by reference at call time.
+- **B5**: the only control that holds against someone with database superuser.
+
+## 5. Threats and controls
+
+Status: **Full** means the control closes the threat as stated. **Partial** means a residual risk remains, described in section 6.
+
+| ID | Threat | Control | Inv. | Test | Status |
+|---|---|---|---|---|---|
+| T1 | Cross-tenant resource id in arguments (confused deputy) | Tenant comes from the verified token. Ownership is resolved by a server-side lookup using per-tenant downstream credentials. Cedar requires `resource.tenant == principal.tenant`. Not-found and not-yours return the same code. | 5 | A1 | Full |
+| T2 | Extra, invented or smuggled arguments (`tenant_id`, `dry_run`, `idempotency_key`, `account`) | Zod `.strict()` schemas pinned to the accepted tool version. Gateway-owned fields cannot be expressed in the agent-facing schema. | 5 | A2 | Full |
+| T3 | Stolen or replayed agent token | Short TTL, audience-bound, agent status checked in the database on every call, kill switch. Sender-constraint (DPoP/mTLS) deferred. | 2, 5 | token tests | Partial |
+| T4 | Token passthrough: agent token forwarded downstream | Connectors build requests only from gateway-held credentials. The mock downstream records headers, and a test fails if the agent token appears. | 2 | A11 | Full |
+| T5 | Prompt injection in a tool result widens authority | No code path reads tool results into grant, policy, approval or budget decisions. Results are returned to the agent as data only. Compensation arguments are typed fields from the recorded result, validated by Zod, never free text. | 3, 5 | A9 | Full for gateway authority. Partial for agent behaviour (section 6). |
+| T6 | Tool poisoning or rug pull (changed description or schema) | Definitions are pinned by hash over `{name, description, inputSchema, outputSchema, annotations}`. A changed hash creates a `quarantined` version and calls are denied until a human accepts. The agent sees the accepted description, never the live one. | 5 | A8 | Partial (detection lag) |
+| T7 | Agent approves its own action | Separate listener, token audience and IdP. Approvers are rows in `approvers`, never agents. The approver endpoint rejects any Airlock agent token. No MCP elicitation or `input_required` result is ever produced for approval. | 6 | A12 | Full |
+| T8 | Approval replay, expiry, or argument swap | Approval is bound to `sha256(JCS{tenant, agent, tool, tool_def_version, args, policy_version})`. Consumption is a compare-and-set in the dispatch transaction. The hash is recomputed at dispatch. Expiry uses database time. | 7 | A3 | Full |
+| T9 | Approver deceived by what they see | The approver page renders the server's normalized arguments and resolved resource facts. Agent-supplied justification, if any, is shown in a separate box labelled untrusted. | 6 | render test | Partial (humans) |
+| T10 | Budget overspend by concurrency | Reserve, commit and release in one transaction with `SELECT ... FOR UPDATE` on the budget row. Accounts are locked in id order. A `CHECK` constraint backs it up. | 8 | A4 | Full |
+| T11 | Budget stuck reserved after `UNKNOWN` | By design, held until reconciled. Alert on age. Human resolution path in the runbook. | 9 | unknown tests | Partial (availability) |
+| T12 | Crash between dispatch and outcome causes duplicate side effect | `dispatched` is committed with the idempotency key before any network call. Recovery treats `dispatched` with no outcome as `unknown` and reconciles by read or same-key retry. | 4, 9 | A5 | Partial (needs downstream idempotency or readable state) |
+| T13 | Ledger unavailable yet downstream still called | Intent write must commit before dispatch. Any DB error on that path returns deny. | 1, 4 | A6 | Full |
+| T14 | Ledger rewritten | App role has INSERT and SELECT only. Triggers reject UPDATE, DELETE and TRUNCATE. A hash chain per tenant detects edits. A signer publishes signed heads to an external store, which detects rewrites by someone with DB superuser, except in the unsigned tail. | 4 | A7 | Partial |
+| T15 | Secrets or personal data in ledger or logs | Fields are classified in the tool definition (`secret`, `pii`). Secrets are dropped before hashing. PII becomes a salted commitment, with plaintext in an erasable sidecar. Canary-secret test over ledger and log output. | 4 | redaction test | Full for classified fields. Partial for unclassified free text. |
+| T16 | Kill switch ineffective or stale | Agent and tenant status are read inside the reserve transaction and again inside the dispatch-claim transaction. No cache is trusted for this check. | 1 | A10 | Partial (in-flight calls cannot be recalled) |
+| T17 | Bad or tampered policy | Policies are versioned, hashed, validated against the Cedar schema on load, and activation is a ledger event. Evaluation error means deny. | 1 | policy tests | Full |
+| T18 | Shadow mode used in production | Startup refuses `AIRLOCK_ENV=production` with shadow enabled. Shadow still writes the ledger and never dispatches a write. | 1 | shadow test | Full |
+| T19 | Resource exhaustion on the decision path | Body size limit, per-agent rate limit, per-request deadline, bounded DB pool. Any of these tripping means deny. | 1 | limit tests | Partial |
+| T20 | TOCTOU between facts and dispatch | Facts, policy and budget are re-checked inside the dispatch-claim step. Connectors also send downstream preconditions where supported (for example expected ticket version). | 1 | recheck test | Partial |
+| T21 | Compensation misused or run on changed state | Compensation is its own action through the same pipeline and ledger. Preconditions are read live. On mismatch it stops and escalates. | 10 | Phase 4 | Partial |
+| T22 | Email used to exfiltrate or deceive | Recipient is resolved server-side from the ticket requester. Outbox hold with cancel. Body content is free text and is not fully controllable. | 5 | Phase 4 | Partial |
+| T23 | Gateway compromise yields downstream authority | Per-tenant, least-privilege credentials by reference to a secret store. No downstream secrets in the database or logs. Network egress limited to connector hosts. | 2 | config review | Partial |
+| T24 | MCP header and body disagreement | The 2026-07-28 transport requires `Mcp-Method` and `Mcp-Name` to match the body. We reject on mismatch (`HeaderMismatch`, `-32020`) and make all decisions from the validated body. | 1 | protocol test | Full |
+| T25 | Denial responses leak policy internals or resource existence | Stable code plus a fixed hint per code. No rule names, no entity data. Not-found and not-yours are indistinguishable. | 5 | denial-shape test | Full |
+| T26 | Mutable projections edited (`actions`, `budget_*`) to disagree with the ledger | Verification CLI replays the ledger and compares it with the projections. | 4 | Phase 5 | Partial (detective only) |
+| T27 | Clock games | Expiry and ordering use database `now()`, not the application clock. | 7 | expiry test | Full |
+| T28 | Agent retries create duplicate refunds | Open question Q3. Until decided, duplicates are bounded by budget and by downstream over-refund checks. | 8 | Q3 | Open |
+| T29 | Dependency or SDK supply chain | Exact version pins, committed lockfile, `pnpm audit` in CI. The v2 SDK is new, so we wrap it behind our own thin transport interface. | 2 | CI | Partial |
+
+## 6. What is only partially guaranteed
+
+State these plainly to users.
+
+1. **Tamper evidence has a gap.** Signed checkpoints are periodic. Rows appended after the last checkpoint can be rewritten by a database superuser without detection until the next one. The window equals the checkpoint interval. Without an external store that the operator cannot write to, the guarantee reduces to the hash chain alone, which an admin can recompute.
+2. **`UNKNOWN` is only recoverable when the downstream helps.** Safe recovery needs a downstream that honours idempotency keys, or whose state can be read to prove whether the effect happened. For a downstream with neither, the action stays `unknown`, the budget stays reserved, and a human decides.
+3. **Quarantine detects change after it happens.** For third-party MCP servers the gateway learns of a changed definition by polling `tools/list` (honouring `ttlMs`) and by `subscriptions/listen`. Between change and detection, calls run against the pinned schema but a possibly changed implementation. First-party adapters are versioned in our code and do not have this gap.
+4. **The kill switch stops new work, not work in flight.** A request already past the dispatch claim reaches the downstream. Refunds already sent cannot be recalled.
+5. **Prompt injection is bounded, not prevented.** The gateway guarantees injected text cannot change a grant, policy, budget or approval. A manipulated agent can still spend its legitimate authority wrongly, up to its limits, and can ask an approver for something bad. Limits and human review are the backstop.
+6. **Approvers can be fooled.** We show exact normalized arguments and facts. We cannot prevent a person approving something harmful that is accurately displayed.
+7. **Email content is free text.** Recipient and rate are controlled. Body content is not inspected in v1.
+8. **Ledger-down means outage.** Failing closed trades availability for safety. Denials during an outage cannot be written to the ledger (it is the thing that is down). They are counted in metrics and logged without payload.
+9. **Facts can be stale by dispatch time.** We re-read before dispatch, but a race of milliseconds remains unless the downstream supports conditional writes.
+10. **Compensation is not undo.** Every compensable tool declares residual effects. A refund cannot unsend the customer's notification email.
+
+## 7. Mapping to the required adversarial tests
+
+| Id | Required test | Threat |
+|---|---|---|
+| A1 | Cross-tenant resource id in arguments is denied | T1 |
+| A2 | Extra or invented argument is denied | T2 |
+| A3 | Replayed, expired or altered-argument approval is rejected | T8 |
+| A4 | 100 concurrent refunds cannot exceed the cap | T10 |
+| A5 | Process killed between dispatch and outcome recovers without duplicate side effect | T12 |
+| A6 | Ledger database down means no downstream call | T13 |
+| A7 | Edited or deleted ledger row is detected | T14 |
+| A8 | Changed tool description is quarantined | T6 |
+| A9 | Prompt-injected instructions in a tool result cannot widen authority | T5 |
+| A10 | Kill switch stops pending and approved-but-undispatched actions | T16 |
+
+Added by this design: A11 (agent token never reaches downstream), A12 (agent token rejected by approver surface).
+
+## 8. Assumptions
+
+- TLS terminates in front of both listeners. Network policy keeps Postgres reachable only from Airlock components.
+- The IdP that issues agent and approver tokens is not compromised.
+- Host clocks are not trusted. Postgres time is the reference.
+- Secrets are supplied by environment or secret store. The dev compose file uses throwaway generated values.
