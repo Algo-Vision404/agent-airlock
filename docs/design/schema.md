@@ -213,8 +213,8 @@ CREATE TABLE ledger_events (
   event_type text  NOT NULL,
   payload   text   NOT NULL,                      -- RFC 8785 canonical JSON, after redaction
   prev_hash bytea  NOT NULL,                      -- 32 zero bytes for seq 1
-  hash      bytea  NOT NULL,                      -- sha256(prev_hash || len-prefixed tenant_id || seq(8B BE) || len-prefixed event_type || payload). Tenant is inside the hash so rows cannot be moved between tenants.
-  recorded_at timestamptz NOT NULL DEFAULT now(), -- informational. Not inside the hash domain, see note
+  hash      bytea  NOT NULL,                      -- sha256(prev_hash || lp(tenant_id) || seq(8B BE) || lp(event_type) || lp(recorded_at) || lp(payload)), lp = u32be length prefix
+  recorded_at timestamptz NOT NULL,               -- set by the database (clock_timestamp) inside ledger_append, and inside the hash
   PRIMARY KEY (tenant_id, seq)
 );
 
@@ -229,7 +229,7 @@ GRANT SELECT, INSERT ON ledger_events TO airlock_app;
 Append procedure (one function, called inside the caller's transaction): `SELECT ... FROM ledger_heads WHERE tenant_id=$1 FOR UPDATE`, compute hash in the application, insert the event, update the head. The per-tenant row lock serializes writers for a tenant. That bounds one tenant to a few thousand events per second, which is far above support-agent volume. A different tenant never waits on it.
 
 Notes:
-- The timestamp `ts` that matters for audit is **inside the payload** as `at`, set from database `now()` in the same statement. `recorded_at` is a convenience column, not trusted.
+- `recorded_at` is set by the database inside `ledger_append` and is covered by the hash, so re-timestamping a row is detected. The runtime role writes the ledger only through `ledger_append` (`SECURITY DEFINER`, ADR-0008).
 - Redaction runs before canonicalization and hashing. See "Ledger privacy" below and ADR-0007.
 - Triggers and revokes stop the app and a careless admin. They do not stop a superuser who disables triggers. Signed external checkpoints cover that case.
 
