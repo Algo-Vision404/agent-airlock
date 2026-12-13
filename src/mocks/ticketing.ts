@@ -43,12 +43,14 @@ export interface MockTicketing {
   apiKeys: Map<string, string>;
   faults: Faults;
   requests: RecordedRequest[];
+  /** Number of tools/call requests the tool handler has started serving. */
+  toolCallsServed(): number;
   /** Description shown in tools/list. Change it to simulate a rug pull. */
   setDescription(text: string): void;
   close(): Promise<void>;
 }
 
-export async function startMockTicketing(opts: { port?: number } = {}): Promise<MockTicketing> {
+export async function startMockTicketing(opts: { port?: number; host?: string } = {}): Promise<MockTicketing> {
   const tickets = new Map<string, MockTicket>();
   const apiKeys = new Map<string, string>();
   const faults: Faults = { latencyMs: 0, hangAfterSuccessMs: 0, hangSkipCalls: 0, permissive: false, failAll: false };
@@ -117,16 +119,18 @@ export async function startMockTicketing(opts: { port?: number } = {}): Promise<
       void node(req, res, body);
     });
   });
-  await new Promise<void>((resolve) => http.listen(opts.port ?? 0, '127.0.0.1', resolve));
+  const host = opts.host ?? '127.0.0.1';
+  await new Promise<void>((resolve) => http.listen(opts.port ?? 0, host, resolve));
   const addr = http.address();
   if (!addr || typeof addr === 'string') throw new Error('no address');
 
   return {
-    url: `http://127.0.0.1:${addr.port}/mcp`,
+    url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${addr.port}/mcp`,
     tickets,
     apiKeys,
     faults,
     requests,
+    toolCallsServed: () => toolCalls,
     setDescription(text) {
       description = text;
     },

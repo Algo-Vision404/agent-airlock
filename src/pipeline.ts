@@ -86,12 +86,22 @@ class StepDenied extends Error {
   }
 }
 
-function withDeadline<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const t = new Promise<never>((_, rej) => {
-    timer = setTimeout(() => rej(new DeadlineError()), ms);
-  });
-  return Promise.race([p, t]).finally(() => clearTimeout(timer));
+/**
+ * The decision deadline is checked by the decision code itself, not raced from outside. A race would
+ * return a denial while the decision kept running and could still commit an intent for a call that
+ * never happens. Here the last check is inside the intent transaction, before COMMIT.
+ */
+class Deadline {
+  private readonly at: number;
+  constructor(ms: number) {
+    this.at = Date.now() + ms;
+  }
+  remaining(): number {
+    return Math.max(1, this.at - Date.now());
+  }
+  check(): void {
+    if (Date.now() >= this.at) throw new DeadlineError();
+  }
 }
 
 interface Authorized {
@@ -112,10 +122,15 @@ export async function handleToolCall(
 ): Promise<CallOutcome> {
   let auth: Authorized;
   try {
-    auth = await withDeadline(decide(deps, principal, rawName, rawArgs), deps.config.decisionDeadlineMs);
+    auth = await decide(deps, principal, rawName, rawArgs, new Deadline(deps.config.decisionDeadlineMs));
   } catch (e) {
     if (!(e instanceof StepDenied) && !(e instanceof DeadlineError)) report(deps, 'decide', e);
-    return mapDecisionFailure(e);
+    const out = mapDecisionFailure(e);
+    if (e instanceof DeadlineError) {
+      // Best effort: record that a request timed out. If the ledger is the slow part this fails too.
+      await recordRequestDenied(deps.pool, principal, 'DECISION_TIMEOUT', 'n/a').catch(() => {});
+    }
+    return out;
   }
   return dispatch(deps, principal, auth);
 }
@@ -151,7 +166,13 @@ function pseudoKey(deps: PipelineDeps, tenantId: string): Buffer {
 
 // ------------------------------------------------------------------------------ decision path
 
-async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArgs: unknown): Promise<Authorized> {
+async function decide(
+  deps: PipelineDeps,
+  p: Principal,
+  rawName: unknown,
+  rawArgs: unknown,
+  deadline: Deadline,
+): Promise<Authorized> {
   const key = pseudoKey(deps, p.tenantId);
   const name = typeof rawName === 'string' && rawName.length <= 128 ? rawName : '';
 
@@ -163,12 +184,13 @@ async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArg
   }
   // Drift check: an upstream whose definition changed must be quarantined before this call is allowed.
   try {
-    await deps.registry.ensureFresh(res.tool.serverId, deps.config.driftCheckMaxAgeMs, deps.config.decisionDeadlineMs);
+    await deps.registry.ensureFresh(res.tool.serverId, deps.config.driftCheckMaxAgeMs, deadline.remaining());
   } catch (e) {
     if (isDbFailure(e)) throw e;
     await recordDenied(deps, p, res.tool, 'TOOL_UNVERIFIED', 'n/a');
     throw new StepDenied('TOOL_UNVERIFIED', res.tool);
   }
+  deadline.check();
   res = await deps.registry.resolve(name);
   if (res.kind === 'unknown') throw new StepDenied('TOOL_UNKNOWN');
   const tool = res.tool;
@@ -213,7 +235,7 @@ async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArg
     credential = await deps.secrets.get(a.credential_ref);
     facts = await loadTicketFacts(
       deps.connector,
-      { endpoint: a.endpoint, credential, accountRef: a.account_ref, timeoutMs: deps.config.decisionDeadlineMs },
+      { endpoint: a.endpoint, credential, accountRef: a.account_ref, timeoutMs: deadline.remaining() },
       contract.upstreamName,
       resourceId,
       key,
@@ -224,6 +246,8 @@ async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArg
     throw new StepDenied('RESOURCE_UNAVAILABLE', tool).withAction(id);
   }
 
+  deadline.check();
+
   // 5. policy
   let decision;
   try {
@@ -232,6 +256,7 @@ async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArg
     const id = await recordDenied(deps, p, tool, 'POLICY_DENIED', 'n/a'); // evaluation error means deny
     throw new StepDenied('POLICY_DENIED', tool).withAction(id);
   }
+  deadline.check();
   if (decision.effect === 'deny') {
     const id = await recordDenied(deps, p, tool, decision.code, decision.policyVersion, facts.resourcePseudonym);
     throw new StepDenied(decision.code, tool).withAction(id);
@@ -245,7 +270,7 @@ async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArg
   // 6-8. reserve budget (none for reads), then write intent. One transaction: decide, authorize, claim.
   const actionId = randomUUID();
   const outcome = await tx(deps.pool, async (c) => {
-    await c.query(`SET LOCAL statement_timeout = ${Math.max(100, Math.floor(deps.config.decisionDeadlineMs))}`);
+    await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
     const live = await lockAndCheckAuthority(c, p);
     if (live !== 'ok') {
       await insertActionRow(c, p, tool, actionId, 'denied', live, decision.policyVersion);
@@ -272,6 +297,7 @@ async function decide(deps: PipelineDeps, p: Principal, rawName: unknown, rawArg
       tool_version: tool.version,
       server: tool.serverId,
     });
+    deadline.check(); // past the deadline: roll back the intent, the caller gets DECISION_TIMEOUT
     return 'ok' as const;
   });
   if (outcome !== 'ok') throw new StepDenied(outcome, tool).withAction(actionId);

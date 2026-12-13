@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
+import { inject } from 'vitest';
 import { createPool, type Pool } from '../../src/db.js';
 import { migrate } from '../../src/migrate.js';
 
@@ -31,10 +32,9 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
   await admin.query(`CREATE DATABASE ${name}`);
   await admin.end();
 
-  const appPw = randomBytes(16).toString('hex');
-  const verifierPw = randomBytes(16).toString('hex');
+  const { app: appPw, verifier: verifierPw } = inject('rolePasswords');
   const ownerUrl = withDb(adminUrl, name);
-  await migrate({ ownerUrl, rolePasswords: { airlock_app: appPw, airlock_verifier: verifierPw } });
+  await migrate({ ownerUrl });
 
   const appUrl = withDb(adminUrl, name, 'airlock_app', appPw);
   const verifierUrl = withDb(adminUrl, name, 'airlock_verifier', verifierPw);
