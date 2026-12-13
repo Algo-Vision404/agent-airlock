@@ -1,7 +1,7 @@
 import { createMcpHandler, Server, type McpHttpHandler } from '@modelcontextprotocol/server';
 import { actionStatus, RateLimiter, requestRepeat } from './approvals.js';
 import type { Principal } from './authn.js';
-import { DENY_HINTS, handleToolCall, type CallOutcome, type PipelineDeps } from './pipeline.js';
+import { DENY_HINTS, handleToolCall, isEmailTool, type CallOutcome, type PipelineDeps } from './pipeline.js';
 
 export const SERVER_INFO = { name: 'agent-airlock', version: '0.1.0' } as const;
 
@@ -87,7 +87,7 @@ export function createGatewayHandler(deps: PipelineDeps, limiter = new RateLimit
       server.setRequestHandler('tools/list', async (_req, ctx) => {
         const principal = principalFrom(ctx);
         if (!principal) return { tools: [] };
-        const rows = await deps.registry.listFor(principal.allowedTools);
+        const rows = (await deps.registry.listFor(principal.allowedTools)).filter((r) => deps.config.emailEnabled || !isEmailTool(r));
         return {
           tools: [
             ...rows.map((r) => ({ name: r.gatewayName, description: r.description, inputSchema: r.inputSchema as { type: 'object' } })),

@@ -59,6 +59,8 @@ export interface World {
   tokenFor(a: Minted, opts?: Parameters<Awaited<ReturnType<typeof makeIssuer>>['mint']>[1]): Promise<string>;
   /** Call a tool through the gateway over real MCP (stateless, 2026-07-28). */
   call(token: string, name: string, args: unknown): Promise<CallResult>;
+  /** Tool names the gateway lists for this token (tools/list over MCP). */
+  list(token: string): Promise<string[]>;
   /** A principal as the HTTP layer would build it, for in-process pipeline calls. */
   principal(a: Minted): Promise<Principal>;
   /** Add another task (and grant) for an actor. */
@@ -312,7 +314,8 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     secrets: secretProvider,
     keys,
     pseudonymMaster: randomBytes(32),
-    config: { ...DEFAULT_CONFIG, driftCheckMaxAgeMs: 0, dispatchTimeoutMs: 1500, ...o.config },
+    // the test world runs the outbox worker with a mock relay, so email is on unless a test turns it off
+      config: { ...DEFAULT_CONFIG, driftCheckMaxAgeMs: 0, dispatchTimeoutMs: 1500, emailEnabled: true, ...o.config },
     includeErrorMessages: true,
     log: (step, info) => {
       if (process.env['AIRLOCK_TEST_LOG']) console.error('[airlock]', step, JSON.stringify(info));
@@ -369,6 +372,15 @@ export async function createWorld(o: WorldOptions): Promise<World> {
       await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
       try {
         return (await client.callTool({ name, arguments: args as Record<string, unknown> })) as CallResult;
+      } finally {
+        await client.close().catch(() => {});
+      }
+    },
+    async list(token) {
+      const client = new Client({ name: 'test-agent', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } });
+      await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      try {
+        return (await client.listTools()).tools.map((t) => t.name);
       } finally {
         await client.close().catch(() => {});
       }

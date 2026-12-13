@@ -24,6 +24,12 @@ export interface PipelineConfig {
   maxResultBytes: number;
   /** How long an approval request stays open. */
   approvalTtlMs: number;
+  /**
+   * Whether a mail relay actually sends queued email. Off, email tools are not listed and are denied
+   * (TOOL_UNAVAILABLE): telling an agent "queued" for a message that will never leave misleads it and
+   * the customer. Default off; on only where a relay runs.
+   */
+  emailEnabled: boolean;
 }
 
 export const DEFAULT_CONFIG: PipelineConfig = {
@@ -32,7 +38,13 @@ export const DEFAULT_CONFIG: PipelineConfig = {
   driftCheckMaxAgeMs: 30_000,
   maxResultBytes: 64 * 1024,
   approvalTtlMs: 15 * 60_000,
+  emailEnabled: false,
 };
+
+/** Tools that send email to a person (through the gateway's outbox). */
+export function isEmailTool(tool: { contractId?: string | null }): boolean {
+  return typeof tool.contractId === 'string' && tool.contractId.startsWith('email_send.');
+}
 
 export interface PipelineDeps {
   pool: Pool;
@@ -90,6 +102,7 @@ export const DENY_HINTS = {
   OUTCOME_PARTIAL: 'Part of the change was applied. A human has been asked to review it.',
   OUTCOME_NOT_RECORDED: 'The request was sent, but its result could not be recorded. Do not retry; check the action status.',
   RESULT_TOO_LARGE: 'The result is larger than this gateway returns.',
+  TOOL_UNAVAILABLE: 'This tool is not available in this deployment. Nothing was executed.',
   BUSY: 'The gateway is busy. Nothing was executed and nothing was recorded against this request. Retry after a short wait.',
 } as const;
 export type Code = keyof typeof DENY_HINTS;
@@ -283,6 +296,9 @@ async function decide(
   if (res.kind === 'quarantined') throw new StepDenied('TOOL_QUARANTINED').withAction(await recordDenied(deps, p, tool, 'TOOL_QUARANTINED'));
   if (!p.allowedTools.includes(tool.gatewayName))
     throw new StepDenied('TOOL_NOT_PERMITTED').withAction(await recordDenied(deps, p, tool, 'TOOL_NOT_PERMITTED'));
+  // No relay sends email here: refuse before anything is queued.
+  if (isEmailTool(tool) && !deps.config.emailEnabled)
+    throw new StepDenied('TOOL_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'TOOL_UNAVAILABLE'));
 
   const write = tool.risk !== 'read';
   const contract = getContract(tool.contractId);

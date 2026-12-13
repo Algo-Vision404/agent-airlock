@@ -40,7 +40,7 @@ const reconTick = async () => {
 };
 reconTimer = setTimeout(reconTick, 2000);
 let outboxTimer: NodeJS.Timeout | undefined;
-if (cfg.env === 'development') {
+if (cfg.pipeline.emailEnabled) {
   const outbox = new OutboxWorker(deps, new DevLogRelay());
   const tick = async () => {
     for (const r of await outbox.runOnce().catch(() => [])) metrics.outbox.inc({ result: r.result });
@@ -48,7 +48,7 @@ if (cfg.env === 'development') {
   };
   outboxTimer = setTimeout(tick, 1000);
 } else {
-  log('outbox_disabled', { reason: 'no mail relay configured; emails stay held' });
+  log('email_disabled', { reason: 'no mail relay configured; email tools are not offered' });
 }
 
 const server = createGatewayServer({

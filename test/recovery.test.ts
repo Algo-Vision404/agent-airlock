@@ -310,6 +310,26 @@ describe('compensation (never called undo)', () => {
 
 // ------------------------------------------------------------------ email outbox
 
+describe('email without a relay (production until a provider is wired in)', () => {
+  it('is not listed and is refused before anything is queued', async () => {
+    w.deps.config.emailEnabled = false;
+    try {
+      const tid = freshTicket();
+      const t = await freshTask();
+      const out = await run(t, 'email_send', { ticket_id: tid, subject: 'Your refund', body: 'It is on its way.' });
+      expect(out).toMatchObject({ kind: 'denied', code: 'TOOL_UNAVAILABLE' });
+      const queued = await w.db.owner.query<{ n: number }>('SELECT count(*)::int AS n FROM email_outbox WHERE action_id = $1', [idOf(out)]);
+      expect(queued.rows[0]!.n).toBe(0);
+      // tools/list over MCP does not offer it
+      const names = await w.list(await w.tokenFor(w.a));
+      expect(names).not.toContain('email_send');
+      expect(names).toContain('ticket_get');
+    } finally {
+      w.deps.config.emailEnabled = true;
+    }
+  });
+});
+
 describe('email: held in an outbox, cancellable until sent, irreversible after', () => {
   it('sends only to the ticket requester; a recipient argument is refused', async () => {
     const tid = freshTicket();
