@@ -11,7 +11,8 @@ import type { Registry, ToolRow } from './registry.js';
 import type { SecretProvider } from './secrets.js';
 import { lockSubjectKey, resolveSubject } from './subjects.js';
 import { createApproval, type ApprovalNotice, type ApprovalNotifier } from './approvals.js';
-import { callTiming, type Metrics } from './metrics.js';
+import type { Metrics } from './metrics.js';
+import { callTiming, newCallTiming, timedBudget } from './timing.js';
 
 export interface PipelineConfig {
   /** Ceiling for everything before the intent commit. Exceeding it denies. */
@@ -87,14 +88,20 @@ export const DENY_HINTS = {
   UPSTREAM_TIMEOUT: 'The downstream system did not answer in time.',
   OUTCOME_UNKNOWN: 'The outcome is not known yet. Do not retry; check the action status.',
   OUTCOME_PARTIAL: 'Part of the change was applied. A human has been asked to review it.',
-  OUTCOME_NOT_RECORDED: 'The result could not be recorded, so it was not returned.',
+  OUTCOME_NOT_RECORDED: 'The request was sent, but its result could not be recorded. Do not retry; check the action status.',
   RESULT_TOO_LARGE: 'The result is larger than this gateway returns.',
+  BUSY: 'The gateway is busy. Nothing was executed and nothing was recorded against this request. Retry after a short wait.',
 } as const;
 export type Code = keyof typeof DENY_HINTS;
+
+/** Suggested wait before retrying a `busy` outcome. */
+export const BUSY_RETRY_AFTER_MS = 250;
 
 export type CallOutcome =
   | { kind: 'ok'; actionId: string; content: unknown[]; structured: unknown }
   | { kind: 'denied'; code: Code; actionId?: string }
+  /** Overload, not a decision: the transaction was rolled back (nothing dispatched, reserved or deduped). */
+  | { kind: 'busy'; code: 'BUSY'; retryAfterMs: number }
   | { kind: 'failed'; code: Code; actionId: string }
   | { kind: 'unknown'; actionId: string }
   | { kind: 'duplicate'; actionId: string; state: string }
@@ -162,11 +169,13 @@ export async function handleToolCall(
   opts: CallOptions = {},
 ): Promise<CallOutcome> {
   if (!deps.metrics) return handleToolCallInner(deps, principal, rawName, rawArgs, opts);
-  const timing = { downstreamMs: 0 };
+  const timing = newCallTiming();
   const t0 = performance.now();
   const out = await callTiming.run(timing, () => handleToolCallInner(deps, principal, rawName, rawArgs, opts));
   const tool = typeof rawName === 'string' && /^[a-z_]{1,64}$/.test(rawName) ? rawName : 'other';
   deps.metrics.added.observe(Math.max(0, performance.now() - t0 - timing.downstreamMs) / 1000, { tool });
+  deps.metrics.ledgerLock.observe(timing.ledgerLockMs / 1000, { tool });
+  if (timing.budgetMs > 0) deps.metrics.budget.observe(timing.budgetMs / 1000, { tool });
   deps.metrics.decisions.inc({ tool, outcome: out.kind, code: 'code' in out ? out.code ?? '' : '' });
   return out;
 }
@@ -211,8 +220,18 @@ function report(deps: PipelineDeps, step: string, e: unknown): void {
 function mapDecisionFailure(e: unknown): CallOutcome {
   if (e instanceof StepDenied) return { kind: 'denied', code: e.code, ...(e.actionId ? { actionId: e.actionId } : {}) };
   if (e instanceof DeadlineError) return { kind: 'denied', code: 'DECISION_TIMEOUT' };
+  // Contention (a statement or lock timeout, a deadlock or serialization failure) rolled the whole
+  // transaction back: nothing was dispatched, reserved or recorded, so a retry is safe and not deduped.
+  if (e instanceof ContentionError || isContention(e)) return { kind: 'busy', code: 'BUSY', retryAfterMs: BUSY_RETRY_AFTER_MS };
   // Any other error anywhere before the intent commit is a denial. Never an implicit permit.
   return { kind: 'denied', code: isDbFailure(e) ? 'LEDGER_UNAVAILABLE' : 'DECISION_ERROR' };
+}
+
+/** Postgres errors that mean "try again", not "the database is down": 57014 query canceled (statement
+ *  timeout), 55P03 lock not available, 40001 serialization failure, 40P01 deadlock. */
+export function isContention(e: unknown): boolean {
+  const code = (e as { code?: unknown })?.code;
+  return code === '57014' || code === '55P03' || code === '40001' || code === '40P01';
 }
 
 function isDbFailure(e: unknown): boolean {
@@ -326,9 +345,15 @@ async function decide(
       const id = await recordDenied(deps, p, tool, e.code, resourceRef, decision.policyVersion);
       throw new StepDenied(e.code).withAction(id);
     }
+    // The deadline passed while the intent transaction waited on locks. It rolled back, so this is
+    // overload, not a decision: nothing was dispatched, reserved or recorded, and a retry is safe.
+    if (e instanceof DeadlineError) throw new ContentionError();
     throw e;
   }
 }
+
+/** The intent transaction rolled back because of lock contention or queueing. Mapped to `busy`. */
+class ContentionError extends Error {}
 
 export interface Target {
   endpoint: string;
@@ -514,8 +539,22 @@ async function decideWrite(
     return { kind: 'early', outcome: { kind: 'denied', code: 'APPROVAL_UNSUPPORTED', actionId } };
   }
 
-  // 6. record the action, then reserve budget against it. For approvals the money is held while a human decides.
-  await insertAction(c, p, tool, actionId, effect === 'approval_required' ? 'pending_approval' : 'authorized', null, decision.policyVersion, ident, opts.repeatOf);
+  // 6. record the action, claim it for dispatch, then reserve budget against it last: the shared budget
+  // rows stay locked only for the reserve, the ledger flush and the commit. All of it commits together
+  // before anything is sent, or none of it does. For approvals the money is held while a human decides.
+  const pendingApproval = effect === 'approval_required';
+  if (!pendingApproval) {
+    // the resource as it was before this write, kept for reconciliation and compensation
+    ident.factsCiphertext = seal(dek, Buffer.from(jcs(facts.attrs as JsonValue), 'utf8'), `facts:${actionId}`);
+  }
+  await insertAction(c, p, tool, actionId, pendingApproval ? 'pending_approval' : 'authorized', null, decision.policyVersion, ident, opts.repeatOf);
+  if (!pendingApproval) {
+    await appendEvent(c, p.tenantId, actionId, 'action.decided', {
+      ...decidedPayload(p, tool, decision.policyVersion, resourceRef, subject),
+      ...(cost ? { amount_minor: cost.amountMinor, currency: cost.currency } : {}),
+    });
+    await markDispatched(c, p, tool, actionId);
+  }
   if (cost) {
     const accounts = await c.query<{ id: string }>(
       `SELECT id FROM budget_accounts
@@ -536,10 +575,12 @@ async function decideWrite(
       );
       ids.push(rid);
     }
-    const r = await c.query<{ short: string | null }>('SELECT reserve_budget($1,$2,$3,$4) AS short', [p.tenantId, actionId, ids, cost.amountMinor]);
+    const r = await timedBudget(() =>
+      c.query<{ short: string | null }>('SELECT reserve_budget($1,$2,$3,$4) AS short', [p.tenantId, actionId, ids, cost.amountMinor]),
+    );
     if (r.rows[0]?.short) throw new RollbackDenied('BUDGET_EXCEEDED');
   }
-  if (effect === 'approval_required') {
+  if (pendingApproval) {
     await appendEvent(c, p.tenantId, actionId, 'action.decided', {
       ...decidedPayload(p, tool, decision.policyVersion, resourceRef, subject),
       decision: 'approval_required',
@@ -553,16 +594,6 @@ async function decideWrite(
     deadline.check();
     return { kind: 'early', outcome: { kind: 'pending', actionId, expiresAt: notice.display.expires_at }, notice };
   }
-  await appendEvent(c, p.tenantId, actionId, 'action.decided', {
-    ...decidedPayload(p, tool, decision.policyVersion, resourceRef, subject),
-    ...(cost ? { amount_minor: cost.amountMinor, currency: cost.currency } : {}),
-  });
-  // the resource as it was before this write, kept for reconciliation and compensation
-  await c.query('UPDATE actions SET facts_ciphertext = $2 WHERE id = $1', [
-    actionId,
-    seal(dek, Buffer.from(jcs(facts.attrs as JsonValue), 'utf8'), `facts:${actionId}`),
-  ]);
-  await markDispatched(c, p, tool, actionId);
   deadline.check();
   return {
     kind: 'authorized', actionId, tool, args: contract.toUpstream ? contract.toUpstream(args, facts) : args,
@@ -597,6 +628,7 @@ interface ActionIdentity {
   subject?: string;
   forceReason?: string | null;
   argsCiphertext?: Buffer;
+  factsCiphertext?: Buffer;
 }
 
 async function insertAction(
@@ -613,11 +645,12 @@ async function insertAction(
   await c.query(
     `INSERT INTO actions(id, tenant_id, agent_id, grant_id, initiator_id, task_id, tool_definition_id, tool_key,
                          risk, policy_version, state, deny_code, resource_ref, identity_key, args_fingerprint,
-                         generation, dedupe_mode, primary_subject, force_reason, args_ciphertext, repeat_of)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+                         generation, dedupe_mode, primary_subject, force_reason, args_ciphertext, repeat_of, facts_ciphertext)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
     [id, p.tenantId, p.agentId, p.grantId, p.initiatorId, p.taskId, tool.id, `${tool.serverId}:${tool.name}`,
      tool.risk, policyVersion, state, denyCode, x.resourceRef ?? null, x.identityKey ?? null, x.fingerprint ?? null,
-     x.generation ?? 0, x.dedupeMode ?? null, x.subject ?? null, x.forceReason ?? null, x.argsCiphertext ?? null, repeatOf ?? null],
+     x.generation ?? 0, x.dedupeMode ?? null, x.subject ?? null, x.forceReason ?? null, x.argsCiphertext ?? null, repeatOf ?? null,
+     x.factsCiphertext ?? null],
   );
 }
 
@@ -746,8 +779,8 @@ export async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized):
         [a.actionId, state, cur === 'unknown', resultCt],
       );
       // Budget follows the outcome: committed on success, released on proven non-execution, held while unknown.
-      if (state === 'succeeded' || state === 'partial') await c.query('SELECT commit_reservations($1)', [a.actionId]);
-      if (state === 'failed') await c.query('SELECT release_reservations($1)', [a.actionId]);
+      if (state === 'succeeded' || state === 'partial') await timedBudget(() => c.query('SELECT commit_reservations($1)', [a.actionId]));
+      if (state === 'failed') await timedBudget(() => c.query('SELECT release_reservations($1)', [a.actionId]));
       await appendEvent(c, p.tenantId, a.actionId, state === 'unknown' ? 'action.unknown' : 'action.outcome', {
         outcome: state,
         ...(code ? { code } : {}),

@@ -282,24 +282,51 @@ describe('budgets (A4 and friends)', () => {
       periodStart: new Date(Date.now() - 1000), periodEnd: new Date(Date.now() + 86_400_000),
     }, 'finance@test');
     const before = w.billing.refunds.length;
-    // 100 distinct payments (no dedupe), 1,000 each, against a 50,000 cap.
-    const results = await Promise.all(
-      Array.from({ length: 100 }, (_, i) => viaPipeline(capActor, 'refund_create', refund(`pay_bulk${20 + i}`, 1000))),
-    );
+    // 100 distinct payments (no dedupe), 1,000 each, against a 50,000 cap. Under heavy parallel load a
+    // contended transaction can hit the statement ceiling: that is `busy` (not a policy denial), with
+    // nothing dispatched, reserved or recorded, so the same call is retried and must not be deduped.
+    let busy = 0;
+    const once = async (i: number) => {
+      for (let attempt = 0; ; attempt++) {
+        const r = await viaPipeline(capActor, 'refund_create', refund(`pay_bulk${20 + i}`, 1000));
+        if (r.kind !== 'busy') return r;
+        busy++;
+        expect(r).toEqual({ kind: 'busy', code: 'BUSY', retryAfterMs: expect.any(Number) });
+        if (attempt >= 5) throw new Error('still busy after 5 retries');
+        await new Promise((res) => setTimeout(res, r.retryAfterMs));
+      }
+    };
+    let results = await Promise.all(Array.from({ length: 100 }, (_, i) => once(i)));
+    // A refund that was sent but whose outcome write timed out stays `dispatched` with its budget held;
+    // the reconciler settles it (same-key retry, no second refund). Then it counts as a success.
+    const unrecorded = results.filter((r) => r.kind === 'failed' && r.code === 'OUTCOME_NOT_RECORDED');
+    if (unrecorded.length) {
+      await new Promise((r) => setTimeout(r, 2100)); // stuckAfterMs in the test world
+      for (let pass = 0; pass < 3; pass++) {
+        await w.db.owner.query(`UPDATE actions SET next_reconcile_at = now() WHERE task_id = 'task-cap' AND state = 'unknown'`);
+        await w.reconciler.runOnce();
+      }
+      const settled = await w.db.owner.query<{ id: string; state: string }>(
+        'SELECT id, state FROM actions WHERE id = ANY($1::uuid[])', [unrecorded.map((r) => (r as { actionId: string }).actionId)]);
+      expect(settled.rows.map((r) => r.state)).toEqual(unrecorded.map(() => 'succeeded'));
+      results = results.map((r) => (r.kind === 'failed' && r.code === 'OUTCOME_NOT_RECORDED' ? { kind: 'ok', actionId: r.actionId, content: [], structured: null } : r));
+      console.log(`A4: ${unrecorded.length} outcome(s) not recorded at once, settled by the reconciler`);
+    }
     const ok = results.filter((r) => r.kind === 'ok').length;
     const over = results.filter((r) => r.kind === 'denied' && r.code === 'BUDGET_EXCEEDED').length;
-    // Under heavy parallel load a contended transaction can hit the statement ceiling. That must be
-    // a fail-closed denial with no side effect; it may lower the number of successes, never raise it.
-    const other = results.filter((r) => !(r.kind === 'ok' || (r.kind === 'denied' && r.code === 'BUDGET_EXCEEDED')));
-    for (const r of other) expect(r).toMatchObject({ kind: 'denied' });
-    expect(ok).toBeLessThanOrEqual(50);
-    expect(ok + over + other.length).toBe(100);
-    if (other.length === 0) expect(ok).toBe(50);
-    // One tenant's writes serialize on the ledger head and the budget row; under suite load a few
-    // queue past the 2 s statement ceiling. A large share would mean a real regression.
-    expect(other.length).toBeLessThanOrEqual(15);
-    expect(w.billing.refunds.length - before).toBe(ok);
-    expect(await account('cap-usd')).toEqual({ limit_minor: 50_000, committed_minor: ok * 1000, reserved_minor: 0 });
+    // Every final result is a success or a budget denial; anything else is shown here.
+    expect(results.filter((r) => !(r.kind === 'ok' || (r.kind === 'denied' && r.code === 'BUDGET_EXCEEDED')))).toEqual([]);
+    // After retries the cap fills exactly: no lost slot, no overshoot.
+    expect(ok).toBe(50);
+    expect(over).toBe(50);
+    // A large share of busy results would mean a real regression, not noise.
+    expect(busy).toBeLessThanOrEqual(15);
+    expect(w.billing.refunds.length - before).toBe(50);
+    expect(await account('cap-usd')).toEqual({ limit_minor: 50_000, committed_minor: 50_000, reserved_minor: 0 });
+    // Busy attempts left no action rows: one row per final result.
+    const rows = await w.db.owner.query<{ n: number }>(`SELECT count(*)::int AS n FROM actions WHERE task_id = 'task-cap'`);
+    expect(rows.rows[0]!.n).toBe(100);
+    if (busy) console.log(`A4: ${busy} busy result(s), all retried`);
   }, 120_000);
 
   it('never lets committed + reserved exceed the limit, for any mix of concurrent amounts (property)', async () => {

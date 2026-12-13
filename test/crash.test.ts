@@ -36,13 +36,13 @@ async function spawnCall(actor: Actor, args: unknown, mode: 'normal' | 'hang_bef
   const exited = new Promise<number | null>((r) => child.on('exit', (code) => r(code)));
   return { child, output: () => out, exited };
 }
-async function until(cond: () => Promise<boolean> | boolean, ms = 30_000, what = 'condition') {
+async function until(cond: () => Promise<boolean> | boolean, ms = 30_000, what = 'condition', detail?: () => string) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     if (await cond()) return;
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new Error(`timed out waiting for ${what}`);
+  throw new Error(`timed out waiting for ${what}${detail ? `; child output: ${detail()}` : ''}`);
 }
 async function actionFor(task: string) {
   return (await w.db.owner.query<{ id: string; state: string }>(
@@ -85,7 +85,7 @@ describe('A5: process killed between dispatch and outcome recording', () => {
     const t = await w.addTask(w.a, 'crash-before');
     const pid = 'pay_bulk101';
     const c = await spawnCall(t, refund(pid, 1300), 'hang_before_send');
-    await until(() => c.output().includes('intent-committed'), 30_000, 'the intent to commit');
+    await until(() => c.output().includes('intent-committed'), 30_000, 'the intent to commit', c.output);
     c.child.kill('SIGKILL');
     await c.exited;
     expect(refundsOn(pid)).toHaveLength(0);
@@ -100,7 +100,7 @@ describe('A5: process killed between dispatch and outcome recording', () => {
     const t = await w.addTask(w.a, 'crash-retry');
     const pid = 'pay_bulk102';
     const c = await spawnCall(t, refund(pid, 1400), 'hang_before_send');
-    await until(() => c.output().includes('intent-committed'), 30_000, 'the intent to commit');
+    await until(() => c.output().includes('intent-committed'), 30_000, 'the intent to commit', c.output);
     c.child.kill('SIGKILL');
     await c.exited;
     // The agent, seeing its connection drop, sends the same call again.

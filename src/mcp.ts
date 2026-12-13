@@ -65,6 +65,9 @@ export function toToolResult(o: CallOutcome) {
       return result({ decision: 'shadow', would_be: o.wouldBe, ...(o.code ? { code: o.code } : {}), action_id: o.actionId, hint: 'Shadow mode: nothing was executed.' }, false);
     case 'unknown':
       return result({ decision: 'unknown', code: 'OUTCOME_UNKNOWN', hint: DENY_HINTS.OUTCOME_UNKNOWN, action_id: o.actionId }, true);
+    case 'busy':
+      // Overload, not a policy decision. Nothing was recorded against the request, so a retry is not a duplicate.
+      return result({ decision: 'busy', code: o.code, retryable: true, retry_after_ms: o.retryAfterMs, hint: DENY_HINTS.BUSY }, true);
     case 'denied':
     case 'failed':
       return result({ decision: o.kind === 'denied' ? 'deny' : 'failed', code: o.code, hint: DENY_HINTS[o.code], ...(o.actionId ? { action_id: o.actionId } : {}) }, true);
