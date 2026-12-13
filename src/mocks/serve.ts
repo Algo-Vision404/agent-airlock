@@ -13,6 +13,10 @@ export interface Faults {
   permissive: boolean;
   /** Reply 500 to every request. */
   failAll: boolean;
+  /** Deliver every write twice (as a retrying network or client would). */
+  duplicateDelivery: boolean;
+  /** Apply part of a multi-field write, then fail (ticketing). */
+  partialFailure: boolean;
 }
 
 export interface RecordedRequest {
@@ -49,7 +53,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 export async function serveMock(name: string, register: Register, opts: { port?: number; host?: string } = {}): Promise<MockBase> {
   const apiKeys = new Map<string, string>();
-  const faults: Faults = { latencyMs: 0, hangAfterSuccessMs: 0, hangSkipCalls: 0, permissive: false, failAll: false };
+  const faults: Faults = { latencyMs: 0, hangAfterSuccessMs: 0, hangSkipCalls: 0, permissive: false, failAll: false, duplicateDelivery: false, partialFailure: false };
   const requests: RecordedRequest[] = [];
   let toolCalls = 0;
 

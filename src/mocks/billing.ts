@@ -66,6 +66,21 @@ export async function startMockBilling(opts: { port?: number; host?: string } = 
         },
       );
       server.registerTool(
+        'refund_lookup',
+        {
+          description: 'Find the refund created with an idempotency key, if any.',
+          inputSchema: z.object({ payment_id: z.string(), idempotency_key: z.string() }),
+        },
+        async ({ payment_id, idempotency_key }) => {
+          const c = ctx();
+          const p = payments.get(payment_id);
+          if (!p || p.account !== c.account) return { isError: true, content: [{ type: 'text', text: 'payment not found' }] };
+          const r = refunds.find((x) => x.payment_id === payment_id && x.idempotency_key === idempotency_key);
+          const out = r ? { found: true, refund: { id: r.id, payment_id, amount_minor: r.amount_minor, currency: r.currency } } : { found: false };
+          return { content: [{ type: 'text', text: JSON.stringify(out) }], structuredContent: out };
+        },
+      );
+      server.registerTool(
         'refund_create',
         {
           description: 'Refund part or all of a payment.',
@@ -79,9 +94,21 @@ export async function startMockBilling(opts: { port?: number; host?: string } = 
         },
         async ({ payment_id, amount_minor, currency }) => {
           const c = ctx();
+          const once = () => refundOnce(c, payment_id, amount_minor, currency);
+          const first = once();
+          if (c.faults.duplicateDelivery) once(); // the same request again: the idempotency key must absorb it
+          await c.settle(); // a hang here is "timeout after success": the refund exists
+          return first;
+        },
+      );
+    },
+    opts,
+  );
+
+  type ToolOut = { isError?: boolean; content: { type: 'text'; text: string }[]; structuredContent?: Record<string, unknown> };
+  function refundOnce(c: { account: string; idempotencyKey: string | undefined }, payment_id: string, amount_minor: number, currency: string): ToolOut {
           const prior = c.idempotencyKey ? byKey.get(c.idempotencyKey) : undefined;
           if (prior) {
-            await c.settle();
             const { idempotency_key: _p, ...again } = prior;
             return { content: [{ type: 'text', text: JSON.stringify(again) }], structuredContent: again };
           }
@@ -100,13 +127,8 @@ export async function startMockBilling(opts: { port?: number; host?: string } = 
           };
           refunds.push(r);
           if (c.idempotencyKey) byKey.set(c.idempotencyKey, r);
-          await c.settle(); // a hang here is "timeout after success": the refund exists
           const { idempotency_key: _k, ...out } = r;
-          return { content: [{ type: 'text', text: JSON.stringify(out) }], structuredContent: out };
-        },
-      );
-    },
-    opts,
-  );
+          return { content: [{ type: 'text' as const, text: JSON.stringify(out) }], structuredContent: out };
+  }
   return { ...base, payments, refunds };
 }
