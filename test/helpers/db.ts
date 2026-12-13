@@ -18,6 +18,8 @@ export interface TestDb {
   sts: Pool;
   /** The approver service's role. */
   approver: Pool;
+  /** The checkpoint signer's role. */
+  signer: Pool;
   close(): Promise<void>;
 }
 
@@ -36,7 +38,7 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
   await admin.query(`CREATE DATABASE ${name}`);
   await admin.end();
 
-  const { app: appPw, verifier: verifierPw, sts: stsPw, approver: approverPw } = inject('rolePasswords');
+  const { app: appPw, verifier: verifierPw, sts: stsPw, approver: approverPw, signer: signerPw } = inject('rolePasswords');
   const ownerUrl = withDb(adminUrl, name);
   await migrate({ ownerUrl });
 
@@ -47,6 +49,7 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
   const verifier = createPool({ url: verifierUrl, max: 2 });
   const sts = createPool({ url: withDb(adminUrl, name, 'airlock_sts', stsPw), max: 4 });
   const approver = createPool({ url: withDb(adminUrl, name, 'airlock_approver', approverPw), max: 4 });
+  const signer = createPool({ url: withDb(adminUrl, name, 'airlock_signer', signerPw), max: 2 });
   return {
     name,
     ownerUrl,
@@ -57,8 +60,9 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
     verifier,
     sts,
     approver,
+    signer,
     async close() {
-      await Promise.allSettled([app.end(), verifier.end(), sts.end(), approver.end(), owner.end()]);
+      await Promise.allSettled([app.end(), verifier.end(), sts.end(), approver.end(), signer.end(), owner.end()]);
       const a = new pg.Client({ connectionString: adminUrl });
       await a.connect();
       await a.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
