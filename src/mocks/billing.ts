@@ -1,0 +1,112 @@
+/**
+ * Mock billing server (an MCP server) shaped after a card processor's refund API. Not Stripe: the real
+ * Stripe connector is Phase 4 and will be checked against current Stripe docs.
+ *
+ * Behaviour that matters for the gateway:
+ * - Refunds honour the idempotency key in `_meta["airlock/idempotency-key"]`: the same key returns the
+ *   same refund and never refunds twice (like Stripe's Idempotency-Key header).
+ * - A refund over the remaining amount, in the wrong currency, or on a payment of another account is
+ *   rejected with no effect.
+ * - `refunds` records every refund actually made, so tests can count real side effects.
+ */
+import * as z from 'zod';
+import { serveMock, type MockBase } from './serve.js';
+
+export interface MockPayment {
+  id: string;
+  account: string;
+  customer_email: string;
+  amount_minor: number;
+  currency: string;
+  refunded_minor: number;
+}
+
+export interface MockRefund {
+  id: string;
+  payment_id: string;
+  amount_minor: number;
+  currency: string;
+  idempotency_key: string | undefined;
+}
+
+export interface MockBilling extends MockBase {
+  payments: Map<string, MockPayment>;
+  refunds: MockRefund[];
+}
+
+export async function startMockBilling(opts: { port?: number; host?: string } = {}): Promise<MockBilling> {
+  const payments = new Map<string, MockPayment>();
+  const refunds: MockRefund[] = [];
+  const byKey = new Map<string, MockRefund>();
+
+  const base = await serveMock(
+    'mock-billing',
+    (server, ctx) => {
+      server.registerTool(
+        'payment_get',
+        {
+          description: 'Fetch one payment by id.',
+          inputSchema: z.object({ payment_id: z.string() }),
+          outputSchema: z.object({
+            id: z.string(),
+            account: z.string(),
+            customer_email: z.string(),
+            amount_minor: z.number(),
+            currency: z.string(),
+            refunded_minor: z.number(),
+          }),
+        },
+        async ({ payment_id }) => {
+          const c = ctx();
+          const p = payments.get(payment_id);
+          await c.settle();
+          if (!p || (!c.faults.permissive && p.account !== c.account))
+            return { isError: true, content: [{ type: 'text', text: 'payment not found' }] };
+          return { content: [{ type: 'text', text: JSON.stringify(p) }], structuredContent: { ...p } };
+        },
+      );
+      server.registerTool(
+        'refund_create',
+        {
+          description: 'Refund part or all of a payment.',
+          inputSchema: z.object({
+            payment_id: z.string(),
+            amount_minor: z.number().int(),
+            currency: z.string(),
+            reason: z.string(),
+          }),
+          outputSchema: z.object({ id: z.string(), payment_id: z.string(), amount_minor: z.number(), currency: z.string() }),
+        },
+        async ({ payment_id, amount_minor, currency }) => {
+          const c = ctx();
+          const prior = c.idempotencyKey ? byKey.get(c.idempotencyKey) : undefined;
+          if (prior) {
+            await c.settle();
+            const { idempotency_key: _p, ...again } = prior;
+            return { content: [{ type: 'text', text: JSON.stringify(again) }], structuredContent: again };
+          }
+          const p = payments.get(payment_id);
+          const reject = (why: string) => ({ isError: true, content: [{ type: 'text' as const, text: why }] });
+          if (!p || p.account !== c.account) return reject('payment not found');
+          if (currency !== p.currency) return reject('currency mismatch');
+          if (amount_minor <= 0 || p.refunded_minor + amount_minor > p.amount_minor) return reject('amount exceeds refundable');
+          p.refunded_minor += amount_minor;
+          const r: MockRefund = {
+            id: `re_${refunds.length + 1}`,
+            payment_id,
+            amount_minor,
+            currency,
+            idempotency_key: c.idempotencyKey,
+          };
+          refunds.push(r);
+          if (c.idempotencyKey) byKey.set(c.idempotencyKey, r);
+          await c.settle(); // a hang here is "timeout after success": the refund exists
+          const { idempotency_key: _k, ...out } = r;
+          return { content: [{ type: 'text', text: JSON.stringify(out) }], structuredContent: out };
+        },
+      );
+    },
+    opts,
+  );
+  return { ...base, payments, refunds };
+}
