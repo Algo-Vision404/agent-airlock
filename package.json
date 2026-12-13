@@ -35,6 +35,8 @@
         "dev:token": "tsx --env-file=.env src/cli/dev-token.ts",
         "smoke": "tsx src/cli/smoke.ts",
         "dev:exchange": "tsx --env-file=.env src/cli/dev-exchange.ts",
-        "compensate": "tsx --env-file=.env src/cli/compensate.ts"
+        "compensate": "tsx --env-file=.env src/cli/compensate.ts",
+        "load": "tsx --env-file=.env src/cli/load.ts",
+        "verify": "tsx --env-file=.env src/cli/verify.ts"
     }
 }

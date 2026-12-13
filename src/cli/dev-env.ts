@@ -4,6 +4,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
 import { exportJWK, generateKeyPair } from 'jose';
 
 if (existsSync('.env')) {
@@ -20,6 +21,8 @@ const host = await pair();
 const agent = await pair();
 const idp = await pair();
 const approverIdp = await pair();
+const cp = generateKeyPairSync('ed25519');
+const pemLine = (pem: string) => pem.trim().replace(/\n/g, '\\n'); // one line in .env; the services restore newlines
 const keyA = `key-${hex(12)}`;
 const keyB = `key-${hex(12)}`;
 const keyService = `key-${hex(12)}`;
@@ -30,6 +33,10 @@ const lines = {
   AIRLOCK_VERIFIER_DB_PASSWORD: hex(16),
   AIRLOCK_STS_DB_PASSWORD: hex(16),
   AIRLOCK_APPROVER_DB_PASSWORD: hex(16),
+  AIRLOCK_SIGNER_DB_PASSWORD: hex(16),
+  // Dev only: in production the checkpoint key is a non-exportable KMS key.
+  AIRLOCK_CHECKPOINT_PRIVATE_PEM: pemLine(cp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()),
+  AIRLOCK_CHECKPOINT_PUBLIC_PEM: pemLine(cp.publicKey.export({ type: 'spki', format: 'pem' }).toString()),
   AIRLOCK_APPROVALS_URL: 'http://127.0.0.1:8082',
   AIRLOCK_SLACK_SIGNING_SECRET: hex(16),
   AIRLOCK_TOKEN_ISSUER: 'https://sts.airlock.local',
