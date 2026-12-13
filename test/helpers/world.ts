@@ -1,4 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from 'jose';
+import { Dispatcher } from '../../src/approvals.js';
+import { createApproverServer } from '../../src/approver.js';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
@@ -40,8 +43,19 @@ export interface World {
   principal(a: Minted): Promise<Principal>;
   /** Add another task (and grant) for an actor. */
   addTask(a: Actor, task: string, opts?: { tools?: string[]; limits?: Record<string, number> }): Promise<Actor>;
+  dispatcher: Dispatcher;
+  approver: {
+    url: string;
+    slackSecret: string;
+    /** Sign in on the web surface as an approver IdP subject. Returns the session cookie and CSRF token. */
+    login(subject: string, tenant?: string, opts?: { key?: CryptoKey; aud?: string }): Promise<{ status: number; cookie?: string }>;
+    idToken(subject: string, opts?: { key?: CryptoKey; aud?: string }): Promise<string>;
+  };
   close(): Promise<void>;
 }
+
+export const APPROVER_IDP = 'https://login.corp.example';
+export const INITIATOR_IDP = 'https://idp.example.test';
 
 export interface CallResult {
   isError?: boolean;
@@ -59,6 +73,8 @@ export interface WorldOptions {
   policyText?: string;
   /** Agent-scope USD budget for agent-a. */
   agentBudgetMinor?: number;
+  /** Approver role for refund_create. null: no role, so approval_required denies. */
+  approvalRole?: string | null;
 }
 
 export const DEFAULT_POLICY = `
@@ -111,8 +127,9 @@ export async function createWorld(o: WorldOptions): Promise<World> {
   const addTask = async (x: Actor, task: string, opts: { tools?: string[]; limits?: Record<string, number> } = {}): Promise<Actor> => {
     const grant = `grant-${task}`;
     await db.owner.query(
-      `INSERT INTO tasks(tenant_id, id, agent_id, initiator_id, initiator_kind, status) VALUES ($1,$2,$3,$4,'idp_user','open')`,
-      [x.tenant, task, x.agent, x.initiator],
+      `INSERT INTO tasks(tenant_id, id, agent_id, initiator_id, initiator_kind, status, initiator_issuer, initiator_subject)
+       VALUES ($1,$2,$3,$4,'idp_user','open',$5,$4)`,
+      [x.tenant, task, x.agent, x.initiator, INITIATOR_IDP],
     );
     await db.owner.query(
       `INSERT INTO grants(tenant_id, id, agent_id, task_id, initiator_id, allowed_tools, resource_scope, limits, inputs, expires_at)
@@ -129,8 +146,9 @@ export async function createWorld(o: WorldOptions): Promise<World> {
       [x.tenant, x.agent],
     );
     await db.owner.query(
-      `INSERT INTO tasks(tenant_id, id, agent_id, initiator_id, initiator_kind, status) VALUES ($1,$2,$3,$4,'idp_user','open')`,
-      [x.tenant, x.task, x.agent, x.initiator],
+      `INSERT INTO tasks(tenant_id, id, agent_id, initiator_id, initiator_kind, status, initiator_issuer, initiator_subject)
+       VALUES ($1,$2,$3,$4,'idp_user','open',$5,$4)`,
+      [x.tenant, x.task, x.agent, x.initiator, INITIATOR_IDP],
     );
     await db.owner.query(
       `INSERT INTO grants(tenant_id, id, agent_id, task_id, initiator_id, allowed_tools, resource_scope, limits, inputs, expires_at)
@@ -177,7 +195,28 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     identityFields: ['/payment_id'],
     dedupeMode: 'effect',
     reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection'] },
+    ...(o.approvalRole === null ? {} : { approvalRole: o.approvalRole ?? 'refund_approver' }),
   });
+
+  // Approvers. The initiator of tenant A's tasks ('init-a' at the initiator IdP) is also registered as an
+  // approver with the role, to prove self-approval is refused.
+  const approverIdp = await generateKeyPair('EdDSA', { extractable: true });
+  for (const x of [a, b]) {
+    await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, jwks) VALUES ($1,$2,$3,$4)', [
+      x.tenant, APPROVER_IDP, 'airlock-approvals', { keys: [{ ...(await exportJWK(approverIdp.publicKey)), kid: 'corp-1', alg: 'EdDSA' }] },
+    ]);
+  }
+  await db.owner.query(
+    `INSERT INTO approvers(tenant_id, id, idp_issuer, idp_subject, slack_team_id, slack_user_id, roles, status) VALUES
+      ('t-a','alice',$1,'alice@corp','T1','U_ALICE',ARRAY['refund_approver'],'active'),
+      ('t-a','nora',$1,'nora@corp','T1','U_NORA',ARRAY['viewer'],'active'),
+      ('t-a','self',$2,'init-a','T1','U_SELF',ARRAY['refund_approver'],'active'),
+      ('t-b','bea',$1,'bea@corp','T2','U_BEA',ARRAY['refund_approver'],'active')`,
+    [APPROVER_IDP, INITIATOR_IDP],
+  );
+  await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, jwks) VALUES ($1,$2,$3,$4)', [
+    't-a', INITIATOR_IDP, 'airlock-approvals', { keys: [{ ...(await exportJWK(approverIdp.publicKey)), kid: 'corp-1', alg: 'EdDSA' }] },
+  ]);
 
   for (const x of [a, b]) await activatePolicy(db.owner, x.tenant, o.policyText ?? DEFAULT_POLICY, 'policy-admin@test');
   const year = { start: new Date(Date.now() - 86_400_000), end: new Date(Date.now() + 365 * 86_400_000) };
@@ -213,6 +252,21 @@ export async function createWorld(o: WorldOptions): Promise<World> {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;
   const url = `http://127.0.0.1:${port}/mcp`;
+
+  const dispatcher = new Dispatcher(deps);
+  const slackSecret = randomBytes(16).toString('hex');
+  const approverServer = createApproverServer({
+    pool: db.approver, keys: deps.keys, publicOrigin: 'http://approvals.test', secureCookies: false,
+    slack: { signingSecret: slackSecret, responseUrlOrigin: 'http://127.0.0.1:1' },
+  });
+  await new Promise<void>((r) => approverServer.listen(0, '127.0.0.1', r));
+  const approverUrl = `http://127.0.0.1:${(approverServer.address() as AddressInfo).port}`;
+  const idToken = (subject: string, opts: { key?: CryptoKey; aud?: string } = {}) => {
+    const now = Math.floor(Date.now() / 1000);
+    const iss = subject === 'init-a' ? INITIATOR_IDP : APPROVER_IDP;
+    return new SignJWT({}).setProtectedHeader({ alg: 'EdDSA', kid: 'corp-1' }).setIssuer(iss).setSubject(subject)
+      .setAudience(opts.aud ?? 'airlock-approvals').setIssuedAt(now).setExpirationTime(now + 300).sign(opts.key ?? approverIdp.privateKey);
+  };
 
   const world: World = {
     db,
@@ -255,7 +309,27 @@ export async function createWorld(o: WorldOptions): Promise<World> {
       };
     },
     addTask,
+    dispatcher,
+    approver: {
+      url: approverUrl,
+      slackSecret,
+      idToken,
+      async login(subject, tenant = 't-a', opts = {}) {
+        const res = await fetch(`${approverUrl}/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'http://approvals.test' },
+          body: new URLSearchParams({ tenant, id_token: await idToken(subject, opts) }).toString(),
+          redirect: 'manual',
+        });
+        await res.text();
+        const set = res.headers.get('set-cookie');
+        return { status: res.status, ...(set ? { cookie: set.split(';')[0]! } : {}) };
+      },
+    },
     async close() {
+      dispatcher.stop();
+      approverServer.closeAllConnections();
+      await new Promise<void>((r) => approverServer.close(() => r()));
       await world.gateway.close();
       await mock.close();
       await billing.close();

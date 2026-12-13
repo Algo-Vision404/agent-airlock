@@ -73,11 +73,22 @@ describe('Cedar policy: decisions', () => {
     expect(refundsOn('pay_bulk0')).toHaveLength(1);
   });
 
-  it('turns a refund above the unattended threshold into approval_required, which fails closed until Phase 3', async () => {
+  it('turns a refund above the unattended threshold into approval_required, and sends nothing yet', async () => {
     const t = await freshTask();
     const r = await w.call(await w.tokenFor(t), 'refund_create', refund('pay_bulk1', 3000));
-    expect(denial(r)).toMatchObject({ decision: 'deny', code: 'APPROVAL_UNSUPPORTED' });
+    expect(denial(r)).toMatchObject({ decision: 'approval_required' });
     expect(refundsOn('pay_bulk1')).toHaveLength(0);
+  });
+
+  it('fails closed when approval is required but the tool has no approver role', async () => {
+    await w.db.owner.query(`UPDATE tool_definitions SET approval_role = NULL WHERE gateway_name = 'refund_create' AND status = 'active'`);
+    try {
+      const r = await viaPipeline(await freshTask(), 'refund_create', refund('pay_bulk17', 3000));
+      expect(r).toMatchObject({ kind: 'denied', code: 'APPROVAL_UNSUPPORTED' });
+    } finally {
+      await w.db.owner.query(`UPDATE tool_definitions SET approval_role = 'refund_approver' WHERE gateway_name = 'refund_create' AND status = 'active'`);
+    }
+    expect(refundsOn('pay_bulk17')).toHaveLength(0);
   });
 
   it('denies what a forbid matches (reason fraudulent), with a stable code and no policy detail', async () => {
@@ -216,7 +227,7 @@ describe('per-task dedupe on identity fields', () => {
     const t = await freshTask();
     expect((await viaPipeline(t, 'refund_create', refund('pay_bulk12', 1000))).kind).toBe('ok');
     const r = await viaPipeline(t, 'refund_create', refund('pay_bulk12', 1001));
-    expect(r).toMatchObject({ kind: 'denied', code: 'APPROVAL_UNSUPPORTED' });
+    expect(r).toMatchObject({ kind: 'pending' });
     const row = await w.db.owner.query(`SELECT force_reason, generation FROM actions WHERE id = $1`, [(r as { actionId: string }).actionId]);
     expect(row.rows[0]).toEqual({ force_reason: 'differs_from_earlier', generation: 1 });
     expect(refundsOn('pay_bulk12')).toHaveLength(1);
@@ -227,7 +238,7 @@ describe('per-task dedupe on identity fields', () => {
     const t2 = await freshTask();
     expect((await viaPipeline(t1, 'refund_create', refund('pay_bulk13', 1000))).kind).toBe('ok');
     const r = await viaPipeline(t2, 'refund_create', refund('pay_bulk13', 1000));
-    expect(r).toMatchObject({ kind: 'denied', code: 'APPROVAL_UNSUPPORTED' });
+    expect(r).toMatchObject({ kind: 'pending' });
     const row = await w.db.owner.query(`SELECT force_reason FROM actions WHERE id = $1`, [(r as { actionId: string }).actionId]);
     expect(row.rows[0].force_reason).toBe('cross_task_resource');
     expect(refundsOn('pay_bulk13')).toHaveLength(1);

@@ -90,7 +90,8 @@ describe('deny by default', () => {
     await w.db.owner.query(`UPDATE grants SET allowed_tools = '{}' WHERE tenant_id='t-b'`);
     try {
       const res = await rpc(await w.tokenFor(w.b), 'tools/list', {});
-      expect(res.json.result.tools).toEqual([]);
+      // only the gateway's own status and repeat tools remain
+      expect(res.json.result.tools.map((t: { name: string }) => t.name)).toEqual(['airlock_action_status', 'airlock_request_repeat']);
     } finally {
       await w.db.owner.query(`UPDATE grants SET allowed_tools = ARRAY['ticket_get'] WHERE tenant_id='t-b'`);
     }
@@ -441,7 +442,7 @@ describe('MCP protocol surface (2026-07-28, stateless)', () => {
     const one = await rpc(token, 'tools/list', {});
     const two = await rpc(token, 'tools/list', {});
     expect(one.json.result.tools).toEqual(two.json.result.tools);
-    expect(one.json.result.tools.map((t: { name: string }) => t.name)).toEqual(['payment_get', 'refund_create', 'ticket_get']);
+    expect(one.json.result.tools.map((t: { name: string }) => t.name)).toEqual(['payment_get', 'refund_create', 'ticket_get', 'airlock_action_status', 'airlock_request_repeat']);
     for (const t of one.json.result.tools) expect(t.inputSchema.additionalProperties).toBe(false);
   });
 
