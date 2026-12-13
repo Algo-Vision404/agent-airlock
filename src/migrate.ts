@@ -10,7 +10,7 @@ export interface MigrateOptions {
   /** Connection as the owner role. Not the runtime role. */
   ownerUrl: string;
   /** Passwords for LOGIN roles, taken from the environment by the caller. Never written to a file. */
-  rolePasswords?: Partial<Record<'airlock_app' | 'airlock_verifier', string>>;
+  rolePasswords?: Partial<Record<'airlock_app' | 'airlock_verifier' | 'airlock_sts', string>>;
 }
 
 export async function migrate(opts: MigrateOptions): Promise<string[]> {
