@@ -11,6 +11,7 @@ import type { Registry, ToolRow } from './registry.js';
 import type { SecretProvider } from './secrets.js';
 import { lockSubjectKey, resolveSubject } from './subjects.js';
 import { createApproval, type ApprovalNotice, type ApprovalNotifier } from './approvals.js';
+import { callTiming, type Metrics } from './metrics.js';
 
 export interface PipelineConfig {
   /** Ceiling for everything before the intent commit. Exceeding it denies. */
@@ -44,6 +45,8 @@ export interface PipelineDeps {
   config: PipelineConfig;
   /** Announces approval requests (Slack). Optional: approvers can always use the web page. */
   notifier?: ApprovalNotifier;
+  /** Counters and latency histograms. Downstream time is attributed per call by MeteredConnector. */
+  metrics?: Metrics;
   /**
    * Internal failure sink. Receives the step and a class name. The message is included only when
    * `includeErrorMessages` is set (tests): database messages can quote row values.
@@ -158,6 +161,23 @@ export async function handleToolCall(
   rawArgs: unknown,
   opts: CallOptions = {},
 ): Promise<CallOutcome> {
+  if (!deps.metrics) return handleToolCallInner(deps, principal, rawName, rawArgs, opts);
+  const timing = { downstreamMs: 0 };
+  const t0 = performance.now();
+  const out = await callTiming.run(timing, () => handleToolCallInner(deps, principal, rawName, rawArgs, opts));
+  const tool = typeof rawName === 'string' && /^[a-z_]{1,64}$/.test(rawName) ? rawName : 'other';
+  deps.metrics.added.observe(Math.max(0, performance.now() - t0 - timing.downstreamMs) / 1000, { tool });
+  deps.metrics.decisions.inc({ tool, outcome: out.kind, code: 'code' in out ? out.code ?? '' : '' });
+  return out;
+}
+
+async function handleToolCallInner(
+  deps: PipelineDeps,
+  principal: Principal,
+  rawName: unknown,
+  rawArgs: unknown,
+  opts: CallOptions,
+): Promise<CallOutcome> {
   let d: Authorized | Early;
   try {
     d = await decide(deps, principal, rawName, rawArgs, new Deadline(deps.config.decisionDeadlineMs), opts);
@@ -229,14 +249,16 @@ async function decide(
     throw new StepDenied('TOOL_UNKNOWN');
   }
   // Drift check: an upstream whose definition changed must be quarantined before this call is allowed.
+  let synced: boolean;
   try {
-    await deps.registry.ensureFresh(res.tool.serverId, deps.config.driftCheckMaxAgeMs, deadline.remaining());
+    synced = await deps.registry.ensureFresh(res.tool.serverId, deps.config.driftCheckMaxAgeMs, deadline.remaining());
   } catch (e) {
     if (isDbFailure(e)) throw e;
     throw new StepDenied('TOOL_UNVERIFIED').withAction(await recordDenied(deps, p, res.tool, 'TOOL_UNVERIFIED'));
   }
   deadline.check();
-  res = await deps.registry.resolve(name);
+  // Only a sync that just ran can have changed the definition since the lookup above.
+  if (synced) res = await deps.registry.resolve(name);
   if (res.kind === 'unknown') throw new StepDenied('TOOL_UNKNOWN');
   const tool = res.tool;
   if (res.kind === 'quarantined') throw new StepDenied('TOOL_QUARANTINED').withAction(await recordDenied(deps, p, tool, 'TOOL_QUARANTINED'));
@@ -257,6 +279,9 @@ async function decide(
   // load resource facts, server-side, under this tenant's own downstream credential
   const target = await loadTarget(deps, p, tool);
   if (!target) throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
+  // The active policy is read in parallel with the facts (it is still read fresh for this call).
+  const policyRow = deps.policy.preload?.(p.tenantId);
+  policyRow?.catch(() => {}); // a failure surfaces when it is awaited in evaluate
   const facts = await loadFacts(deps, contract, target, args, deadline, p).catch(() => undefined);
   if (!facts || !facts.owned)
     throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
@@ -281,7 +306,7 @@ async function decide(
   }
   let decision: Decision;
   try {
-    decision = await deps.policy.evaluate({ principal: p, tool, args: cedarArgs, facts, eventInitiated: false });
+    decision = await deps.policy.evaluate({ principal: p, tool, args: cedarArgs, facts, eventInitiated: false }, undefined, policyRow);
   } catch (e) {
     if (isDbFailure(e)) throw e;
     decision = { effect: 'deny', code: 'POLICY_ERROR', policyVersion: 'error' };
@@ -294,6 +319,7 @@ async function decide(
       write
         ? decideWrite(c, deps, p, tool, contract, args, facts, resourceRef, decision, cost, target, actionId, deadline, opts)
         : decideRead(c, p, tool, contract, args, resourceRef, decision, target, actionId, deadline),
+      { statementTimeoutMs: deadline.remaining() },
     );
   } catch (e) {
     if (e instanceof RollbackDenied) {
@@ -361,7 +387,6 @@ async function decideRead(
   actionId: string,
   deadline: Deadline,
 ): Promise<Authorized> {
-  await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
   if (decision.effect === 'deny') throw new RollbackDenied(decision.code);
   // A read that policy wants a human for is not supported (approvals are for writes).
   if (decision.effect === 'approval_required') throw new RollbackDenied('APPROVAL_UNSUPPORTED');
@@ -390,7 +415,6 @@ async function decideWrite(
   deadline: Deadline,
   opts: CallOptions,
 ): Promise<Authorized | Early> {
-  await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
   const toolKey = `${tool.serverId}:${tool.name}`;
 
   // 1. authority: tenant, agent, task, grant share-locked against the kill switch
@@ -707,21 +731,23 @@ export async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized):
       const cur = (await c.query<{ state: string }>('SELECT state FROM actions WHERE id = $1 FOR UPDATE', [a.actionId])).rows[0]?.state;
       if (cur !== 'dispatched' && cur !== 'unknown') return;
       if (cur === 'unknown' && state === 'unknown') return;
-      if (cur === 'unknown') await c.query(`UPDATE actions SET outcome_proof = 'late_response' WHERE id = $1`, [a.actionId]);
-      await c.query('UPDATE actions SET state = $2 WHERE id = $1', [a.actionId, state]);
-      // A write's result (or proven partial effect) is kept, encrypted under the subject key, for the status
-      // tool and for compensation.
-      if (keep && result && a.resultKey && !tooLarge)
-        await c.query('UPDATE actions SET result_ciphertext = $2 WHERE id = $1', [
-          a.actionId,
-          seal(a.resultKey, Buffer.from(JSON.stringify(result.structured ?? null), 'utf8'), `result:${a.actionId}`),
-        ]);
+      // One statement: new state, a late-response proof, the kept result (a write's result or proven partial
+      // effect, encrypted under the subject key), the human flag for partials, and the reconcile schedule.
+      const resultCt = keep && result && a.resultKey && !tooLarge
+        ? seal(a.resultKey, Buffer.from(JSON.stringify(result.structured ?? null), 'utf8'), `result:${a.actionId}`)
+        : null;
+      await c.query(
+        `UPDATE actions SET state = $2::action_state,
+                outcome_proof = CASE WHEN $3::boolean THEN 'late_response' ELSE outcome_proof END,
+                result_ciphertext = COALESCE(result_ciphertext, $4::bytea),
+                needs_human = needs_human OR $2::text = 'partial',
+                next_reconcile_at = CASE WHEN $2::text = 'unknown' THEN now() + interval '5 seconds' ELSE next_reconcile_at END
+          WHERE id = $1`,
+        [a.actionId, state, cur === 'unknown', resultCt],
+      );
       // Budget follows the outcome: committed on success, released on proven non-execution, held while unknown.
       if (state === 'succeeded' || state === 'partial') await c.query('SELECT commit_reservations($1)', [a.actionId]);
-      if (state === 'partial') await c.query('UPDATE actions SET needs_human = true WHERE id = $1', [a.actionId]);
       if (state === 'failed') await c.query('SELECT release_reservations($1)', [a.actionId]);
-      // unknown: schedule reconciliation (ADR-0015)
-      if (state === 'unknown') await c.query(`UPDATE actions SET next_reconcile_at = now() + interval '5 seconds' WHERE id = $1`, [a.actionId]);
       await appendEvent(c, p.tenantId, a.actionId, state === 'unknown' ? 'action.unknown' : 'action.outcome', {
         outcome: state,
         ...(code ? { code } : {}),

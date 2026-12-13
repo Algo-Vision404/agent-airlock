@@ -33,14 +33,26 @@ export function createPool(opts: PoolOptions): Pool {
 }
 
 /**
+ * A transaction-local statement timeout that never exceeds the pool's own ceiling. The server must
+ * cancel a slow statement (57014, locks released, connection reusable) before the client-side
+ * query_timeout gives up on the socket and leaves the statement running.
+ */
+export function localStatementTimeout(pool: Pool, wantMs: number): number {
+  const o = (pool as unknown as { options?: { statement_timeout?: number } }).options;
+  const ceiling = typeof o?.statement_timeout === 'number' ? o.statement_timeout : 2_000;
+  return Math.max(50, Math.floor(Math.min(wantMs, ceiling)));
+}
+/**
  * Run fn inside a transaction. Any throw rolls back. If COMMIT itself fails the outcome is unknown
  * to the caller, so callers must treat a commit error as "not committed, do not proceed".
  */
-export async function tx<T>(pool: Pool, fn: (c: Client) => Promise<T>): Promise<T> {
+export async function tx<T>(pool: Pool, fn: (c: Client) => Promise<T>, opts: { statementTimeoutMs?: number } = {}): Promise<T> {
   const c = await pool.connect();
   let broken = false;
   try {
-    await c.query('BEGIN');
+    // One round trip: BEGIN and, if asked, the statement timeout for this transaction only.
+    const t = opts.statementTimeoutMs;
+    await c.query(t === undefined ? 'BEGIN' : `BEGIN; SET LOCAL statement_timeout = ${localStatementTimeout(pool, t)}`);
     const out = await fn(c);
     try {
       await c.query('COMMIT');

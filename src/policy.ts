@@ -20,8 +20,14 @@ export type Decision =
   | { effect: 'deny'; code: 'POLICY_DENIED' | 'POLICY_ERROR' | 'POLICY_UNAVAILABLE'; policyVersion: string }
   | { effect: 'approval_required'; policyVersion: string };
 
+export interface ActivePolicy {
+  version: string;
+  cedar_policies: string;
+}
+
 export interface PolicyEngine {
-  evaluate(input: PolicyInput, c?: Client): Promise<Decision>;
+  evaluate(input: PolicyInput, c?: Client, preloaded?: Promise<ActivePolicy | undefined>): Promise<Decision>;
+  preload?(tenant: string): Promise<ActivePolicy | undefined>;
 }
 
 // ------------------------------------------------------------------ schema, generated from contracts
@@ -117,13 +123,16 @@ export class CedarPolicyEngine implements PolicyEngine {
 
   constructor(private readonly pool: Pool) {}
 
-  async evaluate(input: PolicyInput, c?: Client): Promise<Decision> {
+  /** Start reading the active policy early (in parallel with the facts read). Read fresh on every call. */
+  preload(tenant: string, c?: Client): Promise<ActivePolicy | undefined> {
+    return (c ?? this.pool)
+      .query<ActivePolicy>('SELECT version, cedar_policies FROM policy_sets WHERE tenant_id = $1 AND active', [tenant])
+      .then((r) => r.rows[0]);
+  }
+
+  async evaluate(input: PolicyInput, c?: Client, preloaded?: Promise<ActivePolicy | undefined>): Promise<Decision> {
     const tenant = input.principal.tenantId;
-    const r = await (c ?? this.pool).query<{ version: string; cedar_policies: string }>(
-      'SELECT version, cedar_policies FROM policy_sets WHERE tenant_id = $1 AND active',
-      [tenant],
-    );
-    const row = r.rows[0];
+    const row = await (preloaded ?? this.preload(tenant, c));
     if (!row) return { effect: 'deny', code: 'POLICY_UNAVAILABLE', policyVersion: 'none' };
     const v = row.version;
     // The stored version must match the text we were given, or someone edited the row.

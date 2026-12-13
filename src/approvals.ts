@@ -7,7 +7,7 @@ import type { Principal } from './authn.js';
 import { hmacSha256, jcs } from './canonical.js';
 import { getContract, type Facts, type FactValue } from './contracts.js';
 import { open, seal } from './crypto.js';
-import { tx, type Client } from './db.js';
+import { localStatementTimeout, tx, type Client } from './db.js';
 import { appendEvent, type JsonValue } from './ledger.js';
 import {
   dispatch, handleToolCall, lockAuthority, loadFacts, loadTarget, tenantKey, Deadline,
@@ -274,7 +274,7 @@ export class Dispatcher {
       });
 
       const claimed = await tx(deps.pool, async (c) => {
-        await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
+        await c.query(`SET LOCAL statement_timeout = ${localStatementTimeout(deps.pool, deadline.remaining())}`);
         const live = await lockAuthority(c, p);
         if (live !== 'ok') return live === 'shadow' ? 'AGENT_DISABLED' : live;
         const a = await c.query(`SELECT 1 FROM actions WHERE id = $1 AND state = 'authorized' AND authorized_until > now() FOR UPDATE`, [r.id]);
