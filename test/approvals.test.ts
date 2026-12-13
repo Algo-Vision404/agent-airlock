@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { activatePolicy, setAgentStatus } from '../src/admin.js';
 import { jcs } from '../src/canonical.js';
 import { open, seal } from '../src/crypto.js';
+import { verifyChain } from '../src/ledger.js';
 import { handleToolCall, type CallOutcome } from '../src/pipeline.js';
 import { acceptVersion } from '../src/registry.js';
 import { SlackNotifier } from '../src/slack.js';
@@ -467,5 +468,16 @@ describe('airlock_action_status and airlock_request_repeat', () => {
     expect(denial(await w.call(await w.tokenFor(pending.t), 'airlock_request_repeat', { action_id: pending.actionId })).code).toBe('ACTION_UNRESOLVED');
     const read = await handleToolCall(w.deps, await w.principal(other), 'ticket_get', { ticket_id: '1' });
     expect(denial(await w.call(await w.tokenFor(other), 'airlock_request_repeat', { action_id: (read as { actionId: string }).actionId })).code).toBe('ACTION_NOT_FOUND');
+  });
+});
+
+// Runs last: every event written above, including those written inside SQL (approval granted, rejected
+// and expired, kill-switch sweeps, a tenant halt), must be canonical and chain-verify.
+describe('ledger after approvals, expiry, kill switch and halt', () => {
+  it('verifies every tenant chain end to end', async () => {
+    await w.db.owner.query(`SELECT set_tenant_status('t-b', 'halted', 'oncall@test')`);
+    const types = (await w.db.owner.query<{ event_type: string }>('SELECT DISTINCT event_type FROM ledger_events')).rows.map((r) => r.event_type);
+    expect(types).toEqual(expect.arrayContaining(['approval.granted', 'approval.rejected', 'approval.expired', 'agent.status_changed', 'tenant.status_changed']));
+    for (const t of ['t-a', 't-b', '_system']) expect(await verifyChain(w.db.verifier, t)).toMatchObject({ ok: true });
   });
 });

@@ -40,6 +40,34 @@ describe('JCS (RFC 8785)', () => {
   });
 });
 
+describe('ledger_canonical (payloads written from SQL)', () => {
+  const sqlCanonical = async (v: unknown) =>
+    (await db.owner.query<{ c: string }>('SELECT ledger_canonical($1::jsonb) AS c', [JSON.stringify(v)])).rows[0]!.c;
+  // Postgres text cannot hold U+0000; otherwise any string, including control and non-ASCII characters.
+  const str = fc.string({ unit: 'binary' }).filter((s) => !s.includes('\u0000') && !/\p{Cs}/u.test(s)); // no lone surrogates
+  const key = fc.string({ unit: fc.constantFrom(...' !"#$%&\'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~'.split('')), maxLength: 8 });
+  const value = fc.letrec((tie) => ({
+    v: fc.oneof(
+      { depthSize: 'small' },
+      str, fc.maxSafeInteger(), fc.boolean(), fc.constant(null),
+      fc.array(tie('v'), { maxLength: 4 }),
+      fc.dictionary(key, tie('v'), { maxKeys: 5 }),
+    ),
+  })).v;
+
+  it('produces exactly what the TypeScript JCS produces (property)', async () => {
+    await fc.assert(fc.asyncProperty(value, async (v) => {
+      expect(await sqlCanonical(v)).toBe(jcs(v));
+    }), { numRuns: 300 });
+  });
+
+  it('refuses values it cannot serialize exactly: fractions, unsafe integers, non-ASCII keys', async () => {
+    await expect(sqlCanonical({ n: 1.5 })).rejects.toThrow(/safe integers/);
+    await expect(db.owner.query(`SELECT ledger_canonical('{"n": 9007199254740993}'::jsonb)`)).rejects.toThrow(/safe integers/);
+    await expect(sqlCanonical({ 'é': 1 })).rejects.toThrow(/key/);
+  });
+});
+
 describe('ledger append', () => {
   it('builds a chain whose SQL-computed hashes match the TypeScript verifier', async () => {
     for (let i = 0; i < 5; i++) await append('t1', i);
