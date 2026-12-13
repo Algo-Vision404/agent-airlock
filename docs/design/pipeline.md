@@ -12,12 +12,13 @@ authenticate → resolve tool (pinned) → validate args → load resource facts
 | # | Step | Reads | Writes | On failure |
 |---|---|---|---|---|
 | 1 | Validate transport | `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, body `_meta` | none | 400 `HeaderMismatch` / `UnsupportedProtocolVersion` |
-| 2 | Authenticate | Bearer token (signature, `aud`, `exp`), `agents` row | none | 401 |
+| 2 | Authenticate | Bearer token issued by token exchange (signature, `aud` = this gateway, `exp`, `jti`), then `agents`, `tasks`, `grants` rows (status, not revoked, not expired). Tenant, agent, initiator, task and grant come from here only. | none | 401 |
 | 3 | Resolve tool | `tool_definitions` accepted version for the tool name. Quarantined or unknown means deny. | none | `TOOL_UNKNOWN`, `TOOL_QUARANTINED` |
-| 4 | Validate args | Zod strict schema of the pinned version. Produces the canonical (JCS) normalized args. | none | `ARGS_INVALID` |
+| 4 | Validate args | Zod strict schema of the pinned version. Produces the canonical (JCS) normalized args. For write tools, a cheap read of `one_write_per_task` returns the existing action at once if the task already made this call. | none | `ARGS_INVALID` |
 | 5 | Load resource facts | Server-side lookups declared by the tool's `resource_bindings`, using per-tenant downstream credentials | none | `RESOURCE_UNAVAILABLE` (uniform for not-found and not-yours) |
 | 6 | Policy | Cedar, active policy set for the tenant. Evaluated for two actions (see ADR-0003). | none | `POLICY_DENIED`, `POLICY_ERROR` |
-| 7 | Reserve budget | `budget_accounts` rows `FOR UPDATE` in id order. Agent and tenant status read in the same transaction. | `budget_reservations`, `actions`, ledger `action.decided` | `BUDGET_EXCEEDED`, `AGENT_DISABLED` |
+| 6a | Approval floor | Code, not policy: a repeat (`airlock_request_repeat`) or a write on a resource already written by another task forces `approval_required`. The floor can raise a `permit` to `approval_required` and never lowers a `deny`. | none | n/a |
+| 7 | Reserve budget | `budget_accounts` rows `FOR UPDATE` in id order, including the per-payment `resource` account. Agent and tenant status read in the same transaction. The `actions` insert happens here, so the unique slot is the authoritative dedupe. A unique violation returns the winning action's handle and releases nothing, since nothing was reserved. | `budget_reservations`, `actions`, ledger `action.decided` | `BUDGET_EXCEEDED`, `AGENT_DISABLED` |
 | 8 | Approval gate | If `approval_required`: create approval bound to the hash, return the pending handle | `approvals`, ledger `approval.requested` | n/a |
 | 9 | Write intent | Dispatch claim (see state machine). Re-checks happen here. | `actions.state=dispatched`, ledger `action.intent` | `LEDGER_UNAVAILABLE`, or any re-check code |
 | 10 | Dispatch | Connector call with the idempotency key and gateway credentials | none | timeout after send means `unknown` |
@@ -34,7 +35,7 @@ Steps 7 to 8 for a permit, and steps 9 for a permit without approval, can share 
 { decision: "approval_required", pending_action_id: "act_…", status_tool: "airlock_action_status", expires_at: … }
 ```
 
-The agent polls `airlock_action_status` (a gateway tool, read class, scoped to the caller's own agent and tenant). The gateway never returns `resultType: "input_required"` for approval and never calls elicitation, since the agent's client could answer those.
+The agent polls `airlock_action_status` (a gateway tool, read-only, rate limited, and limited to the caller's tenant, agent and task; an id from another task returns the same not-found as a nonexistent id). `airlock_request_repeat(action_id)` is the only way to repeat a write. It takes an id, never arguments. The gateway never returns `resultType: "input_required"` for approval and never calls elicitation, since the agent's client could answer those.
 
 After approval, a dispatcher job claims the action. It re-runs steps 3, 5, 6, 7 (reservation still valid) and recomputes the approval hash. Any mismatch means `denied` with `APPROVAL_STALE`.
 
@@ -69,4 +70,4 @@ To be measured in Phase 5, not assumed. The budget is spent as follows:
 - `server/discover` must be implemented.
 - `tools/list` returns `ttlMs` and `cacheScope`. It is deterministic and shows only tools the grant allows. Listing is convenience and is never relied on for enforcement.
 - Cross-call state (the pending handle) is a server-minted handle passed as a tool argument, matching the spec's guidance.
-- The optional tasks extension (`io.modelcontextprotocol/tasks`) is not used in v1 (Q2).
+- The tasks extension (`io.modelcontextprotocol/tasks`) is **not advertised** in `server/discover` and `tasks/*` methods return `-32601`. Its `tasks/update` would give the agent's client an input channel. The gateway also never returns `resultType: "input_required"`.

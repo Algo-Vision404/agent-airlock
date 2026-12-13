@@ -61,19 +61,19 @@ Status: **Full** means the control closes the threat as stated. **Partial** mean
 |---|---|---|---|---|---|
 | T1 | Cross-tenant resource id in arguments (confused deputy) | Tenant comes from the verified token. Ownership is resolved by a server-side lookup using per-tenant downstream credentials. Cedar requires `resource.tenant == principal.tenant`. Not-found and not-yours return the same code. | 5 | A1 | Full |
 | T2 | Extra, invented or smuggled arguments (`tenant_id`, `dry_run`, `idempotency_key`, `account`) | Zod `.strict()` schemas pinned to the accepted tool version. Gateway-owned fields cannot be expressed in the agent-facing schema. | 5 | A2 | Full |
-| T3 | Stolen or replayed agent token | Short TTL, audience-bound, agent status checked in the database on every call, kill switch. Sender-constraint (DPoP/mTLS) deferred. | 2, 5 | token tests | Partial |
+| T3 | Stolen or replayed agent token | Token exchange (RFC 8693) issues tokens that last minutes, with `aud` = gateway. Agent, task and grant status are read from the database on every call. Kill switch and grant revocation take effect before expiry. Sender-constraint (DPoP/mTLS) deferred. | 2, 5 | token tests | Partial |
 | T4 | Token passthrough: agent token forwarded downstream | Connectors build requests only from gateway-held credentials. The mock downstream records headers, and a test fails if the agent token appears. | 2 | A11 | Full |
 | T5 | Prompt injection in a tool result widens authority | No code path reads tool results into grant, policy, approval or budget decisions. Results are returned to the agent as data only. Compensation arguments are typed fields from the recorded result, validated by Zod, never free text. | 3, 5 | A9 | Full for gateway authority. Partial for agent behaviour (section 6). |
 | T6 | Tool poisoning or rug pull (changed description or schema) | Definitions are pinned by hash over `{name, description, inputSchema, outputSchema, annotations}`. A changed hash creates a `quarantined` version and calls are denied until a human accepts. The agent sees the accepted description, never the live one. | 5 | A8 | Partial (detection lag) |
-| T7 | Agent approves its own action | Separate listener, token audience and IdP. Approvers are rows in `approvers`, never agents. The approver endpoint rejects any Airlock agent token. No MCP elicitation or `input_required` result is ever produced for approval. | 6 | A12 | Full |
-| T8 | Approval replay, expiry, or argument swap | Approval is bound to `sha256(JCS{tenant, agent, tool, tool_def_version, args, policy_version})`. Consumption is a compare-and-set in the dispatch transaction. The hash is recomputed at dispatch. Expiry uses database time. | 7 | A3 | Full |
+| T7 | Agent approves its own action | Separate listener, token audience and IdP. Approvers are rows in `approvers`, never agents, must hold the required role, and must differ from the task initiator (checked in SQL). The approver endpoint rejects any Airlock agent token. No MCP elicitation or `input_required` result is ever produced for approval. | 6 | A12 | Full |
+| T8 | Approval replay, expiry, or argument swap | Approval is bound to a keyed HMAC over `JCS{tenant, agent, tool, tool_def_version, args, policy_version, initiator_id, task_id}` (ADR-0006). Any policy change invalidates open approvals. Consumption is a compare-and-set in the dispatch transaction. The hash is recomputed at dispatch. Expiry uses database time. | 7 | A3 | Full |
 | T9 | Approver deceived by what they see | The approver page renders the server's normalized arguments and resolved resource facts. Agent-supplied justification, if any, is shown in a separate box labelled untrusted. | 6 | render test | Partial (humans) |
 | T10 | Budget overspend by concurrency | Reserve, commit and release in one transaction with `SELECT ... FOR UPDATE` on the budget row. Accounts are locked in id order. A `CHECK` constraint backs it up. | 8 | A4 | Full |
 | T11 | Budget stuck reserved after `UNKNOWN` | By design, held until reconciled. Alert on age. Human resolution path in the runbook. | 9 | unknown tests | Partial (availability) |
 | T12 | Crash between dispatch and outcome causes duplicate side effect | `dispatched` is committed with the idempotency key before any network call. Recovery treats `dispatched` with no outcome as `unknown` and reconciles by read or same-key retry. | 4, 9 | A5 | Partial (needs downstream idempotency or readable state) |
 | T13 | Ledger unavailable yet downstream still called | Intent write must commit before dispatch. Any DB error on that path returns deny. | 1, 4 | A6 | Full |
-| T14 | Ledger rewritten | App role has INSERT and SELECT only. Triggers reject UPDATE, DELETE and TRUNCATE. A hash chain per tenant detects edits. A signer publishes signed heads to an external store, which detects rewrites by someone with DB superuser, except in the unsigned tail. | 4 | A7 | Partial |
-| T15 | Secrets or personal data in ledger or logs | Fields are classified in the tool definition (`secret`, `pii`). Secrets are dropped before hashing. PII becomes a salted commitment, with plaintext in an erasable sidecar. Canary-secret test over ledger and log output. | 4 | redaction test | Full for classified fields. Partial for unclassified free text. |
+| T14 | Ledger rewritten | App role has INSERT and SELECT only. Triggers reject UPDATE, DELETE and TRUNCATE. A hash chain per tenant detects edits. A signer with a non-exportable KMS key publishes signed heads to write-once storage in a separate account, which detects rewrites by someone with DB superuser, except in the unsigned tail. | 4 | A7 | Partial |
+| T15 | Secrets or personal data in ledger or logs | Fields are classified in the tool definition (`secret`, `pii`). Secrets are dropped before hashing. PII becomes a per-record random-key HMAC commitment, with plaintext and key in a per-subject encrypted sidecar. The ledger holds pseudonymous ids and no unkeyed hashes of arguments (ADR-0007). Canary-secret test over ledger and log output. | 4 | redaction test | Full for classified fields. Partial for unclassified free text. |
 | T16 | Kill switch ineffective or stale | Agent and tenant status are read inside the reserve transaction and again inside the dispatch-claim transaction. No cache is trusted for this check. | 1 | A10 | Partial (in-flight calls cannot be recalled) |
 | T17 | Bad or tampered policy | Policies are versioned, hashed, validated against the Cedar schema on load, and activation is a ledger event. Evaluation error means deny. | 1 | policy tests | Full |
 | T18 | Shadow mode used in production | Startup refuses `AIRLOCK_ENV=production` with shadow enabled. Shadow still writes the ledger and never dispatches a write. | 1 | shadow test | Full |
@@ -86,7 +86,9 @@ Status: **Full** means the control closes the threat as stated. **Partial** mean
 | T25 | Denial responses leak policy internals or resource existence | Stable code plus a fixed hint per code. No rule names, no entity data. Not-found and not-yours are indistinguishable. | 5 | denial-shape test | Full |
 | T26 | Mutable projections edited (`actions`, `budget_*`) to disagree with the ledger | Verification CLI replays the ledger and compares it with the projections. | 4 | Phase 5 | Partial (detective only) |
 | T27 | Clock games | Expiry and ordering use database `now()`, not the application clock. | 7 | expiry test | Full |
-| T28 | Agent retries create duplicate refunds | Open question Q3. Until decided, duplicates are bounded by budget and by downstream over-refund checks. | 8 | Q3 | Open |
+| T28 | Agent retries create duplicate refunds | Per-task unique index on a keyed args fingerprint. Repeats need approval. Cross-task writes on one resource need approval. Per-payment cumulative caps (ADR-0005). | 8 | A13 | Partial: varied arguments within one task evade the fingerprint, and are caught only by the per-payment cap |
+| T30 | Initiator forged or chosen by the agent | Initiator is proven by an IdP token or a signed event from a registered system, checked by the exchange endpoint, which only registered hosts can call. | 5 | A14 | Full if host and agent are separate processes. **Partial if they share a process** (section 6). |
+| T31 | Exchange endpoint abused (over-broad grant, replayed signed event) | Grant is the intersection of ceiling, initiator rights, template and request, and over-asking is refused. Signed events carry nonces. Hosts are registered and limited to listed agents and templates. | 5 | A14 | Full |
 | T29 | Dependency or SDK supply chain | Exact version pins, committed lockfile, `pnpm audit` in CI. The v2 SDK is new, so we wrap it behind our own thin transport interface. | 2 | CI | Partial |
 
 ## 6. What is only partially guaranteed
@@ -103,6 +105,9 @@ State these plainly to users.
 8. **Ledger-down means outage.** Failing closed trades availability for safety. Denials during an outage cannot be written to the ledger (it is the thing that is down). They are counted in metrics and logged without payload.
 9. **Facts can be stale by dispatch time.** We re-read before dispatch, but a race of milliseconds remains unless the downstream supports conditional writes.
 10. **Compensation is not undo.** Every compensable tool declares residual effects. A refund cannot unsend the customer's notification email.
+11. **Initiator binding in a shared process is partial.** If host and agent run in one process, agent code can reach the exchange credentials or the initiator proof. Deploy them apart.
+12. **Dedupe on all arguments misses varied duplicates in one task.** Per-payment caps bound the damage. ADR-0005 proposes identity fields per tool.
+13. **Erasure covers our side only.** Downstream systems keep their own copies.
 
 ## 7. Mapping to the required adversarial tests
 
@@ -119,7 +124,7 @@ State these plainly to users.
 | A9 | Prompt-injected instructions in a tool result cannot widen authority | T5 |
 | A10 | Kill switch stops pending and approved-but-undispatched actions | T16 |
 
-Added by this design: A11 (agent token never reaches downstream), A12 (agent token rejected by approver surface).
+Added by this design: A11 (agent token never reaches downstream), A12 (agent token rejected by approver surface), A13 (identical write in one task dispatches once, 100 parallel), A14 (grant is the intersection, and over-asking is refused).
 
 ## 8. Assumptions
 

@@ -61,7 +61,7 @@ Every transition is one database transaction that also appends a ledger event. A
 | `proposed` → `denied` | Any pipeline step denies, or error or timeout | `action.denied` (code) | release if reserved |
 | `proposed` → `pending_approval` | Policy `approval_required`, reservation succeeded | `action.decided`, `approval.requested` | reserve |
 | `proposed` → `authorized` | Policy `permit`, reservation succeeded (or read tool with no budget) | `action.decided` | reserve |
-| `pending_approval` → `authorized` | Approval consumed: hash matches, unexpired, unused, approver is not the agent | `approval.consumed`, `action.authorized` | none |
+| `pending_approval` → `authorized` | Approval consumed: hash matches (includes initiator and task), unexpired, unused, approver is active, holds the required role, is not the agent and is not the initiator | `approval.consumed`, `action.authorized` | none |
 | `pending_approval` → `rejected` | Approver rejects | `approval.rejected` | release |
 | `pending_approval` → `expired` | `approvals.expires_at <= now()` | `approval.expired` | release |
 | `pending_approval` → `denied` | Kill switch, policy or tool quarantine at check time | `action.denied` | release |
@@ -69,15 +69,25 @@ Every transition is one database transaction that also appends a ledger event. A
 | `authorized` → `expired` | `authorized_until <= now()` | `action.expired` | release |
 | `authorized` → `denied` | Any re-check fails or kill switch | `action.denied` | release |
 | `dispatched` → `succeeded` | Downstream confirms | `action.outcome` | commit |
-| `dispatched` → `failed` | Downstream definitively rejects with no effect | `action.outcome` | release |
+| `dispatched` → `failed` | Downstream definitively rejects. `effect_absent` is set only if non-execution is confirmed. | `action.outcome` | release if `effect_absent`. Otherwise keep reserved and set `needs_human`. |
 | `dispatched` → `unknown` | Timeout after send, connection reset after send, crash recovery finds no outcome, or ambiguous response | `action.unknown` | keep reserved |
 | `unknown` → `succeeded` | Reconciliation read proves the effect, or same-key retry returns success | `action.reconciled` | commit |
-| `unknown` → `failed` | Reconciliation read proves no effect, or same-key retry returns definite failure | `action.reconciled` | release |
+| `unknown` → `failed` | Reconciliation read proves no effect (`effect_absent = true`), or same-key retry returns definite failure | `action.reconciled` | release |
 | `succeeded` or `failed` → `compensating` | Tool is `compensable`, inside its time window, preconditions read live. For `failed`, only when `partial_effects = true`. | `compensation.started` | none |
 | `compensating` → `compensated` | Child compensation action reached `succeeded` | `compensation.completed` (with residual effects) | none |
 | `compensating` → `compensation_failed` | Preconditions failed, child failed, or window passed | `compensation.failed` | none |
 
 `unknown` has no timeout transition. It leaves only by reconciliation. It is flagged `needs_human` after a configurable age, which is a column, not a state.
+
+## Retry and duplicate rules (ADR-0005)
+
+- A write in a task holds a unique slot `(tenant, task, tool, keyed args fingerprint, generation)` while its action is in any state except `denied`, `rejected`, `expired`, or `failed` with `effect_absent = true`.
+- An identical call in the same task returns the original action's handle or result and dispatches nothing. That includes `unknown`.
+- `effect_absent` becomes true only when non-execution is confirmed: the downstream rejected the request before any effect (for example a validation error with a documented no-side-effect guarantee), or reconciliation read proves the effect is absent. A timeout never sets it.
+- After `effect_absent`, an identical call is a new action with a new id and new idempotency key.
+- A deliberate repeat of a `succeeded` action goes through `airlock_request_repeat(action_id)`. The gateway copies the args from the stored original, never from the agent, creates a new action at `generation + 1` with `repeat_of` set, and **always** requires human approval. Policy may still deny it.
+- A call that touches a resource already touched by a write action from a different task needs approval. Cumulative caps per payment apply across tasks through `resource` budget accounts.
+- Dedupe and the repeat floor apply to write tools. Read tools are never deduplicated.
 
 ## Rules
 
