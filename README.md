@@ -2,7 +2,7 @@
 
 Runtime authority gateway between AI agents and the tools they call.
 
-Status: **Phase 0 (design).** No code yet.
+Status: **Phase 0 (design), decisions recorded, awaiting go-ahead for Phase 1.** No code yet.
 
 - [THREAT_MODEL.md](THREAT_MODEL.md)
 - [Action state machine](docs/design/state-machine.md)

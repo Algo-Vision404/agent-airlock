@@ -8,10 +8,18 @@
 | Q4 Approval binding | Any policy change invalidates open approvals. Hash adds `initiator_id` and `task_id` (invariant 7 amended with owner approval). No self-approval, role required. | ADR-0006 |
 | Q5 Checkpoints, erasure | KMS non-exportable key, S3 Object Lock in a separate account. Salted per-record HMAC commitments, per-subject encrypted sidecar, no unkeyed hashes in the ledger. | ADR-0007 |
 
-## Still open (small, with defaults I will use unless you object)
+## Follow-ups from the second round (all decided, see the ADRs)
 
-1. **State-machine edges** from Phase 0 are not yet confirmed: `proposed → authorized`, `pending_approval → denied`, `authorized → denied`, `unknown → succeeded | failed`, `failed → compensating` (partial only). Default: keep them.
-2. **Rights of a signed-event initiator.** A ticketing webhook event names a requester or assignee who may have no IdP identity. Default: the template maps `event_type → rights`, and such initiators can never be approvers.
-3. **Dedupe identity fields.** ADR-0005 notes that dedupe on all arguments misses a varied duplicate within a task. Default: from Phase 2, each write tool declares identity fields (refund: payment id and amount), and dedupe uses those. The per-payment cap covers the gap until then.
-4. **Sender-constrained tokens** (DPoP or mTLS bound to the agent key). Default: not in v1. Audience binding only.
-5. **Primary subject for encryption.** Each tool declares which resource binding names the data subject whose key encrypts stored args. Default: refunds and tickets use the customer, email uses the recipient.
+| Item | Decision | Record |
+|---|---|---|
+| State-machine edges | Kept. `partial` added. `failed → compensating` dropped. `failed` means proven non-execution. `unknown → failed` needs proof. `authorized → denied` releases the budget in the same transaction. Kill-switch check and dispatch claim are atomic. | state-machine.md, ADR-0002 |
+| Signed-event initiators | Rights from template only. Event actor is data. Resources are server-side links. Money and email always need approval. Replays rejected. | ADR-0004 |
+| Dedupe identity | Refund: payment id. Email: ticket and recipient. Field update: unresolved-only. Different args need approval and show the earlier action. No real write tool before this lands. | ADR-0005 |
+| Sender constraint | None in v1. 5-minute cap, tokens out of logs and model context, risk recorded. | ADR-0004, T3 |
+| Data subject | Server-resolved, one pseudonym per person, email only to the ticket customer, no key destruction with live actions. | ADR-0007 |
+
+## Nothing remains open for Phase 1
+Items I flagged as extensions to your instructions, so you can veto them:
+- `partial` is a new state, and approval-floor reasons are stored in `actions.force_reason`.
+- `succeeded` compensable actions inside their compensation window also block key destruction.
+- Tokens older than 300 seconds (`exp - iat`) are rejected by the gateway even if an issuer signed them.

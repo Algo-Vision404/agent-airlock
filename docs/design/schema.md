@@ -17,7 +17,7 @@ Design-level DDL. It will become the first migration in Phase 1, trimmed to what
 ```sql
 CREATE TYPE risk_class   AS ENUM ('read','reversible','compensable','irreversible');
 CREATE TYPE action_state AS ENUM ('proposed','denied','pending_approval','rejected','expired',
-  'authorized','dispatched','succeeded','failed','unknown',
+  'authorized','dispatched','succeeded','failed','partial','unknown',
   'compensating','compensated','compensation_failed');
 
 CREATE TABLE tenants (
@@ -57,8 +57,8 @@ CREATE TABLE registered_systems (
 CREATE TABLE system_event_nonces (               -- replay protection for signed events
   tenant_id text NOT NULL, system_id text NOT NULL, event_id text NOT NULL,
   seen_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (tenant_id, system_id, event_id)
-);
+  PRIMARY KEY (tenant_id, system_id, event_id)   -- insert in the same transaction as task creation. A duplicate rejects the exchange.
+);                                               -- retained at least as long as the freshness window; events older than the window are rejected on timestamp alone
 
 -- Admin-defined. Maps an initiator's IdP roles or an event type to rights.
 CREATE TABLE grant_templates (
@@ -74,11 +74,22 @@ CREATE TABLE tasks (
   host_id text NOT NULL, external_ref text NOT NULL,   -- the host's own reference, for idempotent task creation
   agent_id text NOT NULL, initiator_id text NOT NULL, initiator_issuer text NOT NULL, initiator_subject text NOT NULL,
   initiator_kind text NOT NULL CHECK (initiator_kind IN ('idp_user','system_event')),
+  event_actor_pseudonym text,                    -- requester or assignee named by a system event. DATA ONLY. Grants nothing.
   template_id text NOT NULL, template_version int NOT NULL,
   status text NOT NULL CHECK (status IN ('open','closed')),
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, id), UNIQUE (tenant_id, host_id, external_ref),
   FOREIGN KEY (tenant_id, agent_id) REFERENCES agents(tenant_id, id)
+);
+
+-- What the gateway itself linked to a task, server-side. For system-event tasks the resource scope can only be these.
+-- Filled by the gateway reading the ticket system with its own credentials, never from event or agent fields.
+CREATE TABLE task_resource_links (
+  tenant_id text NOT NULL, task_id text NOT NULL,
+  resource_type text NOT NULL, resource_pseudonym text NOT NULL,   -- e.g. ('ticket','res_…'), ('payment','res_…'), ('customer','subj_…')
+  linked_via text NOT NULL,                      -- 'ticket_requester' | 'ticket_payment_reference' | ...
+  linked_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, task_id, resource_type, resource_pseudonym)
 );
 
 -- The issued grant is a snapshot of the intersection, computed once at exchange.
@@ -110,6 +121,11 @@ CREATE TABLE tool_definitions (
   description text NOT NULL,
   description_hash bytea NOT NULL,               -- sha256 of JCS{name,description,inputSchema,outputSchema,annotations}
   risk risk_class NOT NULL,
+  category text NOT NULL CHECK (category IN ('money','email','ticket','other')),   -- 'money' and 'email' force approval for event-initiated tasks
+  identity_fields text[],                        -- JSON pointers that identify the target for dedupe. Required for every non-read tool.
+  dedupe_mode text CHECK (dedupe_mode IN ('effect','unresolved')),  -- 'effect': slot held while any effect may exist. 'unresolved': only until succeeded. Required for non-read.
+  reconciliation_spec jsonb,                     -- idempotency_support, non_execution_proof kind, in-flight horizon. Required for non-read.
+  approval_role text,
   recovery_spec jsonb,                           -- required when risk='compensable'. See below.
   field_classes jsonb NOT NULL DEFAULT '{}',     -- JSON pointer -> 'secret' | 'pii'
   resource_bindings jsonb NOT NULL DEFAULT '[]',
@@ -117,6 +133,8 @@ CREATE TABLE tool_definitions (
   accepted_by text, accepted_at timestamptz,
   UNIQUE (server_id, name, version),
   CHECK (risk <> 'compensable' OR recovery_spec IS NOT NULL),
+  -- Hard gate: no write tool can exist without dedupe and reconciliation specs.
+  CHECK (risk = 'read' OR (identity_fields IS NOT NULL AND cardinality(identity_fields) > 0 AND dedupe_mode IS NOT NULL AND reconciliation_spec IS NOT NULL)),
   CHECK (status <> 'active' OR accepted_by IS NOT NULL)
 );
 CREATE UNIQUE INDEX one_active_per_tool ON tool_definitions(server_id, name) WHERE status = 'active';
@@ -139,15 +157,17 @@ CREATE TABLE actions (
   policy_version bytea NOT NULL,
   parent_action_id uuid REFERENCES actions(id),  -- set for compensations
   repeat_of uuid REFERENCES actions(id),         -- set when created by airlock_request_repeat
-  generation int NOT NULL DEFAULT 0,             -- 0 for the original, +1 per approved repeat
+  generation int NOT NULL DEFAULT 0,             -- 0 for the original, +1 per approved repeat or differing-args follow-up
+  identity_key bytea,                            -- HMAC(tenant identity key, JCS(identity fields)). NULL for reads.
+  dedupe_mode text,                              -- copied from the tool definition at creation
+  slot_held boolean NOT NULL DEFAULT false,      -- maintained by the transition trigger from (dedupe_mode, state)
+  force_reason text,                             -- 'repeat' | 'cross_task_resource' | 'differs_from_earlier' | 'event_initiated' | NULL
   state action_state NOT NULL,
   deny_code text,
   primary_subject text,                          -- pseudonymous subject id whose key encrypts args_ciphertext
   args_ciphertext bytea NOT NULL,                -- normalized args, encrypted under the subject key. Needed to dispatch after approval.
   args_fingerprint bytea NOT NULL,               -- HMAC-SHA256(tenant fingerprint key, JCS(args)). Keyed, so not guessable from a dump.
   binding_hash bytea NOT NULL,                   -- HMAC-SHA256(tenant binding key, JCS{tenant,agent,tool,tool_def_version,args,policy_version,initiator_id,task_id})
-  effect_absent boolean NOT NULL DEFAULT false,  -- true only when non-execution is confirmed (see state machine)
-  partial_effects boolean NOT NULL DEFAULT false,
   needs_human boolean NOT NULL DEFAULT false,
   lease_owner text, lease_expires_at timestamptz,
   authorized_until timestamptz,
@@ -158,20 +178,26 @@ CREATE TABLE actions (
 );
 CREATE INDEX actions_recovery ON actions(state, updated_at) WHERE state IN ('dispatched','unknown','compensating');
 
--- Per-task deduplication of writes. A second identical write in the same task hits this index and
--- the gateway returns the original action instead. Read tools are not inserted under this rule (risk <> 'read').
--- Slots are freed only by outcomes with no effect: denied, rejected, expired, and failed with confirmed non-execution.
-CREATE UNIQUE INDEX one_write_per_task ON actions(tenant_id, task_id, tool_key, args_fingerprint, generation)
-  WHERE parent_action_id IS NULL
-    AND state NOT IN ('denied','rejected','expired')
-    AND NOT (state = 'failed' AND effect_absent);
+-- Per-task deduplication of writes, on declared identity fields (ADR-0005), not on all arguments.
+-- slot_held is true for: effect-mode tools in every state except denied, rejected, expired, failed;
+-- unresolved-mode tools in every state before succeeded (and always while unknown, partial, compensating).
+-- 'failed' frees the slot because failed means PROVEN non-execution.
+CREATE UNIQUE INDEX one_write_per_identity ON actions(tenant_id, task_id, tool_key, identity_key, generation)
+  WHERE slot_held;
+
+-- Serializes the same-args / different-args decision per identity. Locked FOR UPDATE at reserve time.
+CREATE TABLE action_identities (
+  tenant_id text NOT NULL, task_id text NOT NULL, tool_key text NOT NULL, identity_key bytea NOT NULL,
+  current_generation int NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, task_id, tool_key, identity_key)
+);
 ```
 
-`unknown` keeps its slot, so an identical call in that task returns the `unknown` action. A `failed` action with `effect_absent = false` also keeps its slot and needs human attention. A `failed` action is retried by simply calling again once `effect_absent` is true. That creates a new action with a new idempotency key.
+The index uses `tool_key` (`server:name`), not the definition id, so accepting a new tool version mid-task does not reopen the slot. Failing toward fewer duplicates is the safe direction. The decision of same-args versus different-args compares `args_fingerprint` of the slot holder under the `action_identities` row lock, so two racing calls cannot both pass.
 
-The index uses `tool_key` (`server:name`), not the definition id, so accepting a new tool version mid-task does not reopen the slot. Failing toward fewer duplicates is the safe direction.
+Registration rule: a tool definition with `risk <> 'read'` and no identity fields, dedupe mode and reconciliation spec cannot be inserted (CHECK above) and cannot be accepted. The connector configuration refuses to load credentials for a write tool whose dedupe test suite is not marked green in CI. No real write tool is enabled before this is in place.
 
-A `BEFORE UPDATE` trigger on `actions` rejects any `state` change not in the transition table in `state-machine.md`, and rejects changes to the identity columns (`tenant_id`, `agent_id`, `tool_definition_id`, `args_hash`, `binding_hash`, `policy_version`).
+A `BEFORE UPDATE` trigger on `actions` rejects any `state` change not in the transition table in `state-machine.md`, and rejects changes to the identity columns (`tenant_id`, `agent_id`, `tool_definition_id`, `args_fingerprint`, `identity_key`, `binding_hash`, `policy_version`).
 
 ## Ledger
 
@@ -224,9 +250,17 @@ Nothing guessable goes into the ledger. Payloads contain only:
 ```sql
 CREATE TABLE subjects (                            -- pseudonym registry
   tenant_id text NOT NULL, pseudonym text NOT NULL,
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active','erasure_pending','erased')),  -- erasure_pending denies new writes for the subject
   wrapped_dek bytea,                               -- per-subject data key, wrapped by the KMS. NULL after erasure.
   erased_at timestamptz,
   PRIMARY KEY (tenant_id, pseudonym)
+);
+CREATE TABLE subject_identifiers (                -- one person, one pseudonym, one key. Email and provider ids resolve to the same row.
+  tenant_id text NOT NULL, kind text NOT NULL CHECK (kind IN ('email','ticket_customer_id','billing_customer_id')),
+  identifier_hmac bytea NOT NULL,                  -- HMAC under a per-tenant key over the normalized identifier. Raw value lives only in the sidecar.
+  pseudonym text NOT NULL,
+  PRIMARY KEY (tenant_id, kind, identifier_hmac),
+  FOREIGN KEY (tenant_id, pseudonym) REFERENCES subjects(tenant_id, pseudonym)
 );
 CREATE TABLE ledger_sidecar (                      -- erasable. Not part of the hash chain.
   tenant_id text NOT NULL, seq bigint NOT NULL, field_path text NOT NULL,
@@ -239,6 +273,8 @@ CREATE TABLE ledger_sidecar (                      -- erasable. Not part of the 
 ```
 
 Erasure sets `subjects.wrapped_dek = NULL` and destroys the KMS-held data key. Every sidecar row, `args_ciphertext` and approval snapshot for that subject, including copies in backups, becomes unreadable. Plaintext and `k_record` go together, so the surviving commitments cannot be brute-forced. The chain still verifies because it covers only the commitments. Before erasure, an auditor with sidecar access can recompute each HMAC and prove what was recorded.
+
+Erasure procedure: lock the subjects row FOR UPDATE, set erasure_pending, and refuse to destroy the key while any action with this primary_subject is pending_approval, uthorized, dispatched, unknown, partial or compensating. I add succeeded compensable actions still inside their compensation window, because compensation reads the stored result. Action creation takes the same row FOR SHARE, so no action can slip in between the check and the destruction. The request stays queued until the subject drains, then runs.
 
 Limit: the pseudonym-to-person link lives in the sidecar and in the downstream systems. If a downstream system keeps the data, erasing our side does not erase theirs.
 

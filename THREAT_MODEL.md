@@ -61,7 +61,7 @@ Status: **Full** means the control closes the threat as stated. **Partial** mean
 |---|---|---|---|---|---|
 | T1 | Cross-tenant resource id in arguments (confused deputy) | Tenant comes from the verified token. Ownership is resolved by a server-side lookup using per-tenant downstream credentials. Cedar requires `resource.tenant == principal.tenant`. Not-found and not-yours return the same code. | 5 | A1 | Full |
 | T2 | Extra, invented or smuggled arguments (`tenant_id`, `dry_run`, `idempotency_key`, `account`) | Zod `.strict()` schemas pinned to the accepted tool version. Gateway-owned fields cannot be expressed in the agent-facing schema. | 5 | A2 | Full |
-| T3 | Stolen or replayed agent token | Token exchange (RFC 8693) issues tokens that last minutes, with `aud` = gateway. Agent, task and grant status are read from the database on every call. Kill switch and grant revocation take effect before expiry. Sender-constraint (DPoP/mTLS) deferred. | 2, 5 | token tests | Partial |
+| T3 | Stolen or replayed agent token | Token exchange (RFC 8693) issues tokens with `aud` = gateway and a lifetime of at most 5 minutes, enforced by the verifier. Tokens are kept out of logs, results and errors (canary test). Agent, task and grant status are read from the database on every call. Kill switch and grant revocation take effect before expiry. **No sender constraint in v1 (accepted risk):** a stolen token works from anywhere until expiry, bounded by its grant and budgets. | 2, 5 | token tests | Partial |
 | T4 | Token passthrough: agent token forwarded downstream | Connectors build requests only from gateway-held credentials. The mock downstream records headers, and a test fails if the agent token appears. | 2 | A11 | Full |
 | T5 | Prompt injection in a tool result widens authority | No code path reads tool results into grant, policy, approval or budget decisions. Results are returned to the agent as data only. Compensation arguments are typed fields from the recorded result, validated by Zod, never free text. | 3, 5 | A9 | Full for gateway authority. Partial for agent behaviour (section 6). |
 | T6 | Tool poisoning or rug pull (changed description or schema) | Definitions are pinned by hash over `{name, description, inputSchema, outputSchema, annotations}`. A changed hash creates a `quarantined` version and calls are denied until a human accepts. The agent sees the accepted description, never the live one. | 5 | A8 | Partial (detection lag) |
@@ -86,9 +86,12 @@ Status: **Full** means the control closes the threat as stated. **Partial** mean
 | T25 | Denial responses leak policy internals or resource existence | Stable code plus a fixed hint per code. No rule names, no entity data. Not-found and not-yours are indistinguishable. | 5 | denial-shape test | Full |
 | T26 | Mutable projections edited (`actions`, `budget_*`) to disagree with the ledger | Verification CLI replays the ledger and compares it with the projections. | 4 | Phase 5 | Partial (detective only) |
 | T27 | Clock games | Expiry and ordering use database `now()`, not the application clock. | 7 | expiry test | Full |
-| T28 | Agent retries create duplicate refunds | Per-task unique index on a keyed args fingerprint. Repeats need approval. Cross-task writes on one resource need approval. Per-payment cumulative caps (ADR-0005). | 8 | A13 | Partial: varied arguments within one task evade the fingerprint, and are caught only by the per-payment cap |
-| T30 | Initiator forged or chosen by the agent | Initiator is proven by an IdP token or a signed event from a registered system, checked by the exchange endpoint, which only registered hosts can call. | 5 | A14 | Full if host and agent are separate processes. **Partial if they share a process** (section 6). |
+| T28 | Agent retries or varies a write to duplicate it (refund changed by one cent, email re-sent) | Per-task unique index on declared identity fields (refund: payment id; email: ticket and recipient; field update: ticket and field, while unresolved). Same arguments return the original. Different arguments need approval and show the earlier action. Repeats need approval. Cross-task writes on one resource need approval. Per-payment caps (ADR-0005). | 8 | A13 | Full for declared identity fields. Gap if a tool's identity fields are chosen too narrowly. Each tool gets a vary-every-other-argument test. |
+| T30 | Initiator forged or chosen by the agent | Initiator is proven by an IdP token or a signed event from a registered system, checked by the exchange endpoint, which only registered hosts can call. Event requester and assignee are data and grant nothing. | 5 | A14 | Full if host and agent are separate processes. **Partial if they share a process** (section 6). |
 | T31 | Exchange endpoint abused (over-broad grant, replayed signed event) | Grant is the intersection of ceiling, initiator rights, template and request, and over-asking is refused. Signed events carry nonces. Hosts are registered and limited to listed agents and templates. | 5 | A14 | Full |
+| T32 | Ticket opened by an attacker triggers an event-initiated task | Rights from the template only. Resources limited to gateway-made server-side links. Money and email always need approval. Event ids are single-use (replay cannot create a second task and escape dedupe). Event freshness window. Rate limits per system and requester. Event initiators can never approve. | 5, 6 | A15 | Full for authority. Partial for volume (approval fatigue). |
+| T33 | Erasure destroys a key that a live action still needs, or a new action slips in during erasure | Subject row lock. Key not destroyed while the person has `pending_approval`, `authorized`, `dispatched`, `unknown`, `partial` or `compensating` actions, or an open compensation window. `erasure_pending` denies new writes. | 4, 10 | A16 | Full |
+| T34 | Late downstream apply after we declared `failed`, causing a duplicate on retry | `failed` requires proof of non-execution (explicit no-effect rejection, key lookup after the in-flight horizon, or a fence). Ambiguity is always `unknown`. | 9 | A17 | Partial (depends on connector proof kind; `none` stays `unknown`) |
 | T29 | Dependency or SDK supply chain | Exact version pins, committed lockfile, `pnpm audit` in CI. The v2 SDK is new, so we wrap it behind our own thin transport interface. | 2 | CI | Partial |
 
 ## 6. What is only partially guaranteed
@@ -106,7 +109,9 @@ State these plainly to users.
 9. **Facts can be stale by dispatch time.** We re-read before dispatch, but a race of milliseconds remains unless the downstream supports conditional writes.
 10. **Compensation is not undo.** Every compensable tool declares residual effects. A refund cannot unsend the customer's notification email.
 11. **Initiator binding in a shared process is partial.** If host and agent run in one process, agent code can reach the exchange credentials or the initiator proof. Deploy them apart.
-12. **Dedupe on all arguments misses varied duplicates in one task.** Per-payment caps bound the damage. ADR-0005 proposes identity fields per tool.
+12. **Dedupe is only as good as each tool's identity fields.** A badly chosen field set can be varied around. Per-payment caps and cross-task approval are the backstop.
+14. **Stolen tokens work until expiry** (5 minutes at most) because tokens are not sender-constrained. Keeping tokens out of the model's context is the host's job, and the gateway cannot verify it.
+15. **Event-initiated volume.** Forced approvals stop a ticket spammer from moving money or sending email, but can flood approvers.
 13. **Erasure covers our side only.** Downstream systems keep their own copies.
 
 ## 7. Mapping to the required adversarial tests
@@ -124,7 +129,7 @@ State these plainly to users.
 | A9 | Prompt-injected instructions in a tool result cannot widen authority | T5 |
 | A10 | Kill switch stops pending and approved-but-undispatched actions | T16 |
 
-Added by this design: A11 (agent token never reaches downstream), A12 (agent token rejected by approver surface), A13 (identical write in one task dispatches once, 100 parallel), A14 (grant is the intersection, and over-asking is refused).
+Added by this design: A11 (agent token never reaches downstream), A12 (agent token rejected by approver surface), A13 (identical write in one task dispatches once, 100 parallel), A14 (grant is the intersection, and over-asking is refused), A15 (event-initiated task limits and replay), A16 (erasure blocked while live actions exist), A17 (no `unknown → failed` without proof, including a late downstream apply), and A18 (the kill switch and the dispatch claim cannot interleave: a killed agent never reaches `dispatched`).
 
 ## 8. Assumptions
 
