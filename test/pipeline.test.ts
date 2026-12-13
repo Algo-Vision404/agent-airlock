@@ -442,7 +442,7 @@ describe('MCP protocol surface (2026-07-28, stateless)', () => {
     const one = await rpc(token, 'tools/list', {});
     const two = await rpc(token, 'tools/list', {});
     expect(one.json.result.tools).toEqual(two.json.result.tools);
-    expect(one.json.result.tools.map((t: { name: string }) => t.name)).toEqual(['payment_get', 'refund_create', 'ticket_get', 'airlock_action_status', 'airlock_request_repeat']);
+    expect(one.json.result.tools.map((t: { name: string }) => t.name)).toEqual(['email_send', 'payment_get', 'refund_create', 'ticket_get', 'ticket_update', 'airlock_action_status', 'airlock_request_repeat']);
     for (const t of one.json.result.tools) expect(t.inputSchema.additionalProperties).toBe(false);
   });
 

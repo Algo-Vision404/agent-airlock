@@ -18,6 +18,26 @@ import { hashUpstreamDefinition, registerTool, Registry, type RegisterToolSpec }
 import { StaticSecretProvider } from '../../src/secrets.js';
 import { startMockBilling, type MockBilling } from '../../src/mocks/billing.js';
 import { startMockTicketing, type MockTicketing } from '../../src/mocks/ticketing.js';
+import { RoutingConnector } from '../../src/connectors/router.js';
+import { StripeConnector } from '../../src/connectors/stripe.js';
+import { ZendeskConnector } from '../../src/connectors/zendesk.js';
+import { Compensator, OUTBOX_TOOL, OutboxConnector, OutboxWorker, Reconciler, RelayError, type MailMessage, type MailRelay } from '../../src/recovery.js';
+
+/** In-memory mail relay with fault injection. `idempotent` mirrors whether a real provider dedupes on Message-ID. */
+export class MockRelay implements MailRelay {
+  idempotent = false;
+  sent: MailMessage[] = [];
+  faults = { hangMs: 0, refuse: false };
+  async send(m: MailMessage, timeoutMs: number): Promise<{ id: string }> {
+    if (this.faults.refuse) throw new RelayError('before_send', 'connection refused');
+    if (!(this.idempotent && this.sent.some((s) => s.messageId === m.messageId))) this.sent.push(m);
+    if (this.faults.hangMs > timeoutMs) {
+      await new Promise((r) => setTimeout(r, timeoutMs));
+      throw new RelayError('after_send', 'timeout');
+    }
+    return { id: `relay-${m.messageId}` };
+  }
+}
 import { createTestDb, type TestDb } from './db.js';
 import { AUDIENCE, ISSUER, makeIssuer, type Minted } from './tokens.js';
 
@@ -51,6 +71,12 @@ export interface World {
     login(subject: string, tenant?: string, opts?: { key?: CryptoKey; aud?: string }): Promise<{ status: number; cookie?: string }>;
     idToken(subject: string, opts?: { key?: CryptoKey; aud?: string }): Promise<string>;
   };
+  /** Test-only: the local wrapping key, so a child process can act as the same gateway. */
+  keyMaster: Buffer;
+  reconciler: Reconciler;
+  compensator: Compensator;
+  outbox: OutboxWorker;
+  relay: MockRelay;
   close(): Promise<void>;
 }
 
@@ -75,6 +101,12 @@ export interface WorldOptions {
   agentBudgetMinor?: number;
   /** Approver role for refund_create. null: no role, so approval_required denies. */
   approvalRole?: string | null;
+  /** Email hold in seconds. */
+  holdSeconds?: number;
+  /** More downstream credentials, by reference. */
+  extraSecrets?: Record<string, string>;
+  /** Reconciliation horizon for ticket_update, in seconds. */
+  ticketHorizonSeconds?: number;
 }
 
 export const DEFAULT_POLICY = `
@@ -86,9 +118,11 @@ permit (principal, action == Airlock::Action::"invoke_unattended", resource == A
   when { context.args has amount_minor && context.args.amount_minor <= 2000 };
 forbid (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"refund_create")
   when { context.args has reason && context.args.reason == "fraudulent" };
+permit (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"ticket_update");
+permit (principal, action in Airlock::Action::"any_invoke", resource == Airlock::Tool::"email_send");
 `;
 
-export const ALL_TOOLS = ['ticket_get', 'payment_get', 'refund_create'];
+export const ALL_TOOLS = ['ticket_get', 'payment_get', 'refund_create', 'ticket_update', 'email_send'];
 
 export async function createWorld(o: WorldOptions): Promise<World> {
   const db = await createTestDb(o.adminUrl);
@@ -157,13 +191,15 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     );
   }
   await db.owner.query(
-    `INSERT INTO tool_servers(id, kind, endpoint, credential_ref) VALUES ('ticketing','mcp',$1,'srv-ticketing'), ('billing','mcp',$2,'srv-billing')`,
+    `INSERT INTO tool_servers(id, kind, endpoint, credential_ref) VALUES ('ticketing','mcp',$1,'srv-ticketing'), ('billing','mcp',$2,'srv-billing'),
+       ('outbox','native','native:outbox','outbox-cred')`,
     [mock.url, billing.url],
   );
   await db.owner.query(
     `INSERT INTO downstream_accounts(tenant_id, server_id, account_ref, credential_ref) VALUES
        ('t-a','ticketing','acct-a','cred-a'), ('t-b','ticketing','acct-b','cred-b'),
-       ('t-a','billing','acct-a','bill-a'), ('t-b','billing','acct-b','bill-b')`,
+       ('t-a','billing','acct-a','bill-a'), ('t-b','billing','acct-b','bill-b'),
+       ('t-a','outbox','outbox','outbox-cred'), ('t-b','outbox','outbox','outbox-cred')`,
   );
 
   // Register tools as a human would: from the upstream definitions they reviewed.
@@ -194,8 +230,38 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     category: 'money',
     identityFields: ['/payment_id'],
     dedupeMode: 'effect',
-    reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection'] },
     ...(o.approvalRole === null ? {} : { approvalRole: o.approvalRole ?? 'refund_approver' }),
+    reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection', 'key_lookup_after_horizon'], key_retention_seconds: 82_800, horizon_seconds: 120 },
+  });
+  await reg('ticketing', upTicketing, 'ticket_update', 'ticket_update.v1', {
+    risk: 'compensable',
+    category: 'ticket',
+    identityFields: ['/ticket_id', 'keys:'],
+    dedupeMode: 'unresolved',
+    reconciliationSpec: { idempotency_support: 'read_to_verify', non_execution_proof: ['explicit_rejection', 'fenced'], horizon_seconds: o.ticketHorizonSeconds ?? 2, reports_partial: true },
+    recoverySpec: {
+      compensating_tool: 'ticket_update',
+      arg_mapping: {
+        ticket_id: { from: 'args:/ticket_id' },
+        status: { from: 'before:/status', when: 'applied:/status' },
+        priority: { from: 'before:/priority', when: 'applied:/priority' },
+      },
+      preconditions: [{ live: 'live:/updated_at', equals: 'result:/updated_at' }],
+      window_seconds: 86_400,
+      residual_effects: ['The customer may already have been notified of the change.', 'Ticket history shows both the change and its compensation.'],
+    },
+  });
+  await registerTool(db.owner, {
+    serverId: 'outbox', name: 'email_send', gatewayName: 'email_send', inputSchema: contractJsonSchema(getContract('email_send.v1')!),
+    description: OUTBOX_TOOL.description ?? '', upstreamHash: hashUpstreamDefinition(OUTBOX_TOOL), contractId: 'email_send.v1',
+    risk: 'compensable', category: 'email', acceptedBy: 'reviewer@test',
+    identityFields: ['/ticket_id', 'facts:subject'], dedupeMode: 'effect',
+    reconciliationSpec: { idempotency_support: 'by_key', non_execution_proof: ['explicit_rejection'], key_retention_seconds: 10 ** 9 },
+    recoverySpec: {
+      compensating_tool: 'airlock:outbox_cancel', arg_mapping: {}, preconditions: [], window_seconds: 3600,
+      residual_effects: ['None if cancelled before the hold ends. Once sent, an email cannot be recalled.'],
+    },
+    approvalRole: 'email_approver',
   });
 
   // Approvers. The initiator of tenant A's tasks ('init-a' at the initiator IdP) is also registered as an
@@ -229,8 +295,14 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     limitMinor: 100_000, periodStart: year.start, periodEnd: year.end,
   }, 'finance@test');
 
-  const connector = o.connector ?? new McpUpstreamConnector();
-  const secretProvider = new StaticSecretProvider(secrets);
+  const keyMaster = randomBytes(32);
+  const keys = new LocalKeyService(keyMaster);
+  const connector = o.connector ?? new RoutingConnector(new McpUpstreamConnector(), {
+    outbox: new OutboxConnector(db.app, keys, o.holdSeconds ?? 2),
+    stripe: new StripeConnector(),
+    zendesk: new ZendeskConnector(),
+  });
+  const secretProvider = new StaticSecretProvider({ ...secrets, 'outbox-cred': 'local', ...o.extraSecrets });
   const registry = new Registry(db.app, connector, secretProvider);
   const deps: PipelineDeps = {
     pool: db.app,
@@ -238,7 +310,7 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     policy: o.policy ?? new CedarPolicyEngine(db.app),
     connector,
     secrets: secretProvider,
-    keys: new LocalKeyService(randomBytes(32)),
+    keys,
     pseudonymMaster: randomBytes(32),
     config: { ...DEFAULT_CONFIG, driftCheckMaxAgeMs: 0, dispatchTimeoutMs: 1500, ...o.config },
     includeErrorMessages: true,
@@ -254,6 +326,10 @@ export async function createWorld(o: WorldOptions): Promise<World> {
   const url = `http://127.0.0.1:${port}/mcp`;
 
   const dispatcher = new Dispatcher(deps);
+  const reconciler = new Reconciler(deps, { stuckAfterMs: 2000, maxAttempts: 5, batch: 20 });
+  const compensator = new Compensator(deps);
+  const relay = new MockRelay();
+  const outbox = new OutboxWorker(deps, relay);
   const slackSecret = randomBytes(16).toString('hex');
   const approverServer = createApproverServer({
     pool: db.approver, keys: deps.keys, publicOrigin: 'http://approvals.test', secureCookies: false,
@@ -310,6 +386,11 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     },
     addTask,
     dispatcher,
+    keyMaster,
+    reconciler,
+    compensator,
+    outbox,
+    relay,
     approver: {
       url: approverUrl,
       slackSecret,
