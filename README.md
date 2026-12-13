@@ -2,7 +2,7 @@
 
 Runtime authority gateway between AI agents and the tools they call.
 
-Status: **Phase 1 (walking skeleton) complete, awaiting review.** One read tool (`ticket_get`) runs end to end. Every write is denied.
+Status: **Phase 2 (authority) complete, awaiting review.** Cedar policy, argument contracts, token exchange (RFC 8693), budgets, per-task dedupe, kill switch and shadow mode. Writes run against mocks only. Actions that need human approval are denied until Phase 3.
 
 ## Run it
 
@@ -12,11 +12,11 @@ Requires Node 24, Docker, and pnpm through corepack (`corepack enable`).
 pnpm install
 pnpm dev:env          # writes .env with throwaway keys (gitignored, never committed)
 docker compose up -d --build --wait
-pnpm smoke            # own ticket permitted, other tenant's ticket and invented args denied
+pnpm smoke            # real token exchange, then reads, refunds, duplicate, approval and limit cases
 pnpm test             # Testcontainers starts its own Postgres
 ```
 
-The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamable HTTP). `pnpm dev:token a` prints a 2-minute agent token for tenant A. It stands in for the token exchange endpoint, which is not built yet.
+The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamable HTTP). The token service listens on `127.0.0.1:8081/oauth/token`. `pnpm dev:exchange a support_lead <task-ref>` plays the trusted host and prints a gateway token. `pnpm dev:token a` signs one directly, skipping the exchange (dev only).
 
 ## Design
 
@@ -37,4 +37,8 @@ The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamabl
 | `src/pipeline.ts` | The fixed pipeline: resolve, validate, facts, policy, intent, dispatch, outcome |
 | `src/registry.ts` | Pinned tool definitions, drift detection and quarantine, human acceptance |
 | `src/ledger.ts` | Append and chain verification |
-| `src/mocks/ticketing.ts` | Mock downstream MCP server with fault injection |
+| `src/policy.ts` | Cedar schema generation, activation checks, evaluation (errors deny) |
+| `src/contracts.ts` | Strict argument contracts, server-side facts, costs, preconditions |
+| `src/sts.ts` | Token exchange (RFC 8693) and grant intersection |
+| `src/admin.ts` | Control plane: policy activation, kill switch, tenant halt, shadow mode, budgets |
+| `src/mocks/` | Mock ticketing and billing MCP servers with fault injection |
