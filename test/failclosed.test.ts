@@ -35,7 +35,7 @@ describe('A6: ledger database down means no downstream call', () => {
 
   it('calls nothing if the intent commit fails, even after every check passed', async () => {
     // Break only ledger_append, the last step before dispatch, by revoking it for one call.
-    await w.db.owner.query('REVOKE EXECUTE ON FUNCTION ledger_append(text, uuid, text, text) FROM airlock_app');
+    await w.db.owner.query('REVOKE EXECUTE ON FUNCTION ledger_append(text, uuid, text, text), ledger_append_many(text, uuid[], text[], text[]) FROM airlock_app');
     const before = downstreamToolCalls();
     try {
       const r = await w.call(await w.tokenFor(w.a), 'ticket_get', { ticket_id: '1' });
@@ -48,7 +48,7 @@ describe('A6: ledger database down means no downstream call', () => {
       expect(callsWithIdempotencyKey).toEqual([]);
       expect(downstreamToolCalls() - before).toBeLessThanOrEqual(1);
     } finally {
-      await w.db.owner.query('GRANT EXECUTE ON FUNCTION ledger_append(text, uuid, text, text) TO airlock_app');
+      await w.db.owner.query('GRANT EXECUTE ON FUNCTION ledger_append(text, uuid, text, text), ledger_append_many(text, uuid[], text[], text[]) TO airlock_app');
     }
     const noAction = await w.db.owner.query(`SELECT count(*)::int AS n FROM actions WHERE state = 'dispatched'`);
     expect(noAction.rows[0].n).toBe(0);
@@ -157,7 +157,7 @@ describe('read outcome after dispatch', () => {
     w.deps.connector.call = async (input) => {
       const out = await realCall(input);
       if (!input.idempotencyKey.startsWith('facts-')) {
-        await w.db.owner.query('REVOKE EXECUTE ON FUNCTION ledger_append(text, uuid, text, text) FROM airlock_app');
+        await w.db.owner.query('REVOKE EXECUTE ON FUNCTION ledger_append(text, uuid, text, text), ledger_append_many(text, uuid[], text[], text[]) FROM airlock_app');
       }
       return out;
     };
@@ -169,7 +169,7 @@ describe('read outcome after dispatch', () => {
       expect(row.rows[0].state).toBe('dispatched');
     } finally {
       w.deps.connector.call = realCall;
-      await w.db.owner.query('GRANT EXECUTE ON FUNCTION ledger_append(text, uuid, text, text) TO airlock_app');
+      await w.db.owner.query('GRANT EXECUTE ON FUNCTION ledger_append(text, uuid, text, text), ledger_append_many(text, uuid[], text[], text[]) TO airlock_app');
     }
   });
 });
@@ -269,5 +269,35 @@ describe('A8: a changed tool description is quarantined', () => {
     expect(denial(r).code).toBe('TOOL_QUARANTINED');
     const q = (await events(w, '_system')).filter((e) => e.event_type === 'tool.quarantined').at(-1)!;
     expect(q.payload['reason']).toBe('missing_upstream');
+  });
+});
+
+describe('overload: a contended intent transaction is busy, not a decision', () => {
+  it('returns a retryable busy result; nothing is dispatched, reserved or recorded; the same call then succeeds', async () => {
+    const args = { payment_id: 'pay_bulk5', amount_minor: 500, currency: 'USD', reason: 'requested_by_customer' };
+    const token = await w.tokenFor(w.a);
+    const count = async (sql: string) => (await w.db.owner.query<{ n: number }>(sql)).rows[0]!.n;
+    const actionsBefore = await count(`SELECT count(*)::int AS n FROM actions WHERE tool_key = 'billing:refund_create'`);
+    const reservedBefore = await count(`SELECT coalesce(sum(reserved_minor), 0)::int AS n FROM budget_accounts`);
+    const refundsBefore = w.billing.refunds.length;
+    // Another session holds tenant t-a's ledger head: the intent transaction cannot finish in time.
+    const holder = await w.db.owner.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query(`SELECT 1 FROM ledger_heads WHERE tenant_id = 't-a' FOR UPDATE`);
+      const r = await w.call(token, 'refund_create', args);
+      expect(r.isError).toBe(true);
+      expect(denial(r)).toMatchObject({ decision: 'busy', code: 'BUSY', retryable: true, retry_after_ms: expect.any(Number) });
+      expect(w.billing.refunds.length).toBe(refundsBefore);
+      expect(await count(`SELECT count(*)::int AS n FROM actions WHERE tool_key = 'billing:refund_create'`)).toBe(actionsBefore);
+      expect(await count(`SELECT coalesce(sum(reserved_minor), 0)::int AS n FROM budget_accounts`)).toBe(reservedBefore);
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+    }
+    // Same token, same task, same arguments: not a duplicate, because nothing was recorded.
+    const again = await w.call(token, 'refund_create', args);
+    expect(again.isError).toBeFalsy();
+    expect(w.billing.refunds.length).toBe(refundsBefore + 1);
   });
 });

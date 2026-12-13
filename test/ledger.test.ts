@@ -1,7 +1,7 @@
 import fc from 'fast-check';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { jcs } from '../src/canonical.js';
-import { tx } from '../src/db.js';
+import { createPool, tx } from '../src/db.js';
 import { appendEvent, verifyChain } from '../src/ledger.js';
 import { createTestDb, type TestDb } from './helpers/db.js';
 
@@ -90,6 +90,40 @@ describe('ledger append', () => {
       tx(db.app, (c) => c.query(`SELECT * FROM ledger_append('t1', NULL, 'x', 'not json')`)),
     ).rejects.toThrow();
     await expect(tx(db.app, (c) => appendEvent(c, 'nope', null, 'x', {}))).rejects.toThrow(/unknown tenant/);
+  });
+
+  it('writes a transaction\'s events at commit, in order, per tenant, as one consecutive run', async () => {
+    const seqBefore = async (t: string) => (await db.owner.query<{ s: number }>('SELECT last_seq AS s FROM ledger_heads WHERE tenant_id = $1', [t])).rows[0]!.s;
+    const [s1, s2] = [await seqBefore('t1'), await seqBefore('t2')];
+    await tx(db.app, async (c) => {
+      await appendEvent(c, 't2', null, 'batch.event', { i: 0 });
+      await appendEvent(c, 't1', null, 'batch.event', { i: 1 });
+      await appendEvent(c, 't2', null, 'batch.event', { i: 2 });
+      // nothing is visible before commit: the buffer is written by one call just before COMMIT
+      expect(await seqBefore('t1')).toBe(s1);
+    });
+    const rows = (await db.owner.query<{ tenant_id: string; seq: number; payload: string }>(
+      `SELECT tenant_id, seq, payload FROM ledger_events WHERE event_type = 'batch.event' ORDER BY tenant_id, seq`,
+    )).rows;
+    expect(rows.map((r) => [r.tenant_id, r.seq, JSON.parse(r.payload).i])).toEqual([['t1', s1 + 1, 1], ['t2', s2 + 1, 0], ['t2', s2 + 2, 2]]);
+    expect((await verifyChain(db.verifier, 't1')).ok).toBe(true);
+    expect((await verifyChain(db.verifier, 't2')).ok).toBe(true);
+  });
+
+  it('never carries a rolled-back transaction\'s buffer into the next transaction on the same connection', async () => {
+    // One connection, so the second transaction reuses the first one's client.
+    const one = createPool({ url: db.appUrl, max: 1 });
+    try {
+      await expect(tx(one, async (c) => {
+        await appendEvent(c, 't1', null, 'reuse.rolled_back', {});
+        throw new Error('boom');
+      })).rejects.toThrow('boom');
+      await tx(one, (c) => appendEvent(c, 't1', null, 'reuse.committed', {}));
+      const types = (await db.owner.query<{ event_type: string }>(`SELECT event_type FROM ledger_events WHERE event_type LIKE 'reuse.%'`)).rows.map((r) => r.event_type);
+      expect(types).toEqual(['reuse.committed']);
+    } finally {
+      await one.end();
+    }
   });
 
   it('rolls the append back with the transaction, so no event exists for work that did not commit', async () => {

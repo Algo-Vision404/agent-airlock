@@ -5,12 +5,12 @@
  * Added latency = time inside the gateway for a call minus time spent waiting on downstream calls,
  * attributed per call with AsyncLocalStorage.
  */
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createServer, type Server } from 'node:http';
 import type { Connector, ConnectorCall, ConnectorResult, ConnectorTarget, UpstreamTool } from './connector.js';
 import type { Pool } from './db.js';
+import { callTiming } from './timing.js';
 
-export const callTiming = new AsyncLocalStorage<{ downstreamMs: number }>();
+export { callTiming } from './timing.js';
 
 /** Wraps a connector so downstream time is charged to the current call. */
 export class MeteredConnector implements Connector {
@@ -99,6 +99,8 @@ export class Metrics {
   readonly decisions = new Counter('airlock_tool_calls_total', 'Tool calls by tool, outcome kind and code');
   readonly added = new Histogram('airlock_added_latency_seconds', 'Gateway time per tool call, excluding downstream waits', LAT_BUCKETS);
   readonly downstream = new Histogram('airlock_downstream_seconds', 'Time waiting on downstream calls', LAT_BUCKETS);
+  readonly ledgerLock = new Histogram('airlock_ledger_lock_wait_seconds', 'Per call: time waiting for the tenant ledger head lock', LAT_BUCKETS);
+  readonly budget = new Histogram('airlock_budget_seconds', 'Per call: time in budget reserve and commit statements (waits on shared budget rows)', LAT_BUCKETS);
   readonly authFailures = new Counter('airlock_auth_failures_total', 'Rejected bearer tokens by reason');
   readonly reconciled = new Counter('airlock_reconciled_total', 'Reconciler results by result and proof');
   readonly outbox = new Counter('airlock_outbox_total', 'Outbox send results');
@@ -106,7 +108,7 @@ export class Metrics {
   constructor(private readonly gaugePool?: Pool) {}
 
   async render(): Promise<string> {
-    const parts = [this.decisions, this.added, this.downstream, this.authFailures, this.reconciled, this.outbox].map((m) => m.render());
+    const parts = [this.decisions, this.added, this.downstream, this.ledgerLock, this.budget, this.authFailures, this.reconciled, this.outbox].map((m) => m.render());
     // State gauges read from the database at scrape time. A failed read shows as NaN, not as zero.
     const names = ['unknown_actions', 'stuck_dispatched', 'needs_human', 'pending_approvals', 'oldest_unknown_seconds', 'emails_held', 'reserved_minor_total'];
     let values = new Map<string, number>();

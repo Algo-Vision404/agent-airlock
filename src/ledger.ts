@@ -1,19 +1,25 @@
 import { jcs, sha256 } from './canonical.js';
-import type { Client, Pool } from './db.js';
+import { beforeCommit, txLocal, type Client, type Pool } from './db.js';
+import { callTiming } from './timing.js';
 
 export const GENESIS_HASH = Buffer.alloc(32);
 
-export interface AppendResult {
-  seq: number;
-  hash: Buffer;
-  recordedAt: Date;
-}
-
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [k: string]: JsonValue };
 
+interface PendingEvent {
+  tenantId: string;
+  actionId: string | null;
+  eventType: string;
+  payload: string;
+}
+const PENDING = Symbol('ledger.pending');
+
 /**
- * Append one event inside the caller's transaction. The database assigns the sequence, the
- * timestamp and the hash (see ledger_append in migrations/001_init.sql), under a per-tenant lock.
+ * Record one event in the caller's transaction. Inside tx() the event is buffered and all of the
+ * transaction's events are written by one ledger_append_many call just before COMMIT (ADR-0020): the
+ * tenant's head lock is then held only for that statement and the commit. Either every event of the
+ * transaction is written and committed with it, or the transaction rolls back. Outside tx() the event
+ * is written at once. The database assigns sequence, timestamp and hash.
  * Payload must already be redacted: callers build payloads from allowlisted fields only.
  */
 export async function appendEvent(
@@ -22,15 +28,39 @@ export async function appendEvent(
   actionId: string | null,
   eventType: string,
   payload: Record<string, JsonValue>,
-): Promise<AppendResult> {
-  const canonical = jcs(payload);
-  const r = await c.query<{ seq: number; hash: Buffer; recorded_at: Date }>(
-    'SELECT seq, hash, recorded_at FROM ledger_append($1, $2, $3, $4)',
-    [tenantId, actionId, eventType, canonical],
-  );
-  const row = r.rows[0];
-  if (!row) throw new Error('ledger_append returned nothing');
-  return { seq: row.seq, hash: row.hash, recordedAt: row.recorded_at };
+): Promise<void> {
+  const ev: PendingEvent = { tenantId, actionId, eventType, payload: jcs(payload) };
+  // The buffer belongs to this transaction only (it is dropped with the transaction on rollback).
+  const buf = txLocal(c, PENDING, () => {
+    const b: PendingEvent[] = [];
+    beforeCommit(c, () => flushEvents(c, b));
+    return b;
+  });
+  if (!buf) {
+    await writeEvents(c, tenantId, [ev]);
+    return;
+  }
+  buf.push(ev);
+}
+
+async function flushEvents(c: Client, buf: PendingEvent[]): Promise<void> {
+  // One call per tenant chain, tenants in a fixed order so two transactions cannot deadlock on heads.
+  const tenants = [...new Set(buf.map((e) => e.tenantId))].sort();
+  for (const t of tenants) await writeEvents(c, t, buf.filter((e) => e.tenantId === t));
+}
+
+async function writeEvents(c: Client, tenantId: string, evs: PendingEvent[]): Promise<void> {
+  for (let i = 0; i < evs.length; i += 256) {
+    const part = evs.slice(i, i + 256);
+    const r = await c.query<{ last_seq: number; lock_wait_us: number }>(
+      'SELECT last_seq, lock_wait_us FROM ledger_append_many($1, $2::uuid[], $3::text[], $4::text[])',
+      [tenantId, part.map((e) => e.actionId), part.map((e) => e.eventType), part.map((e) => e.payload)],
+    );
+    const row = r.rows[0];
+    if (!row) throw new Error('ledger_append_many returned nothing');
+    const s = callTiming.getStore();
+    if (s) s.ledgerLockMs += Number(row.lock_wait_us) / 1000;
+  }
 }
 
 function lp(s: string): Buffer {

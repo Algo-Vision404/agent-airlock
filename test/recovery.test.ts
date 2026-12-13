@@ -134,10 +134,10 @@ describe('reconciling unknown outcomes (never a blind retry)', () => {
     // The call succeeds but the outcome write fails: the action stays dispatched.
     const out = await withConnector(async (input, real) => {
       const r = await real(input);
-      if (input.toolName === 'refund_create') await w.db.owner.query('REVOKE EXECUTE ON FUNCTION ledger_append(text, uuid, text, text) FROM airlock_app');
+      if (input.toolName === 'refund_create') await w.db.owner.query('REVOKE EXECUTE ON FUNCTION ledger_append(text, uuid, text, text), ledger_append_many(text, uuid[], text[], text[]) FROM airlock_app');
       return r;
     }, () => run(t, 'refund_create', refund(pid, 600))).finally(() =>
-      w.db.owner.query('GRANT EXECUTE ON FUNCTION ledger_append(text, uuid, text, text) TO airlock_app'));
+      w.db.owner.query('GRANT EXECUTE ON FUNCTION ledger_append(text, uuid, text, text), ledger_append_many(text, uuid[], text[], text[]) TO airlock_app'));
     expect(out).toMatchObject({ kind: 'failed', code: 'OUTCOME_NOT_RECORDED' });
     const id = idOf(out);
     expect((await row(id)).state).toBe('dispatched');

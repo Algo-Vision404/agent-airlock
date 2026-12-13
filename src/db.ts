@@ -53,7 +53,12 @@ export async function tx<T>(pool: Pool, fn: (c: Client) => Promise<T>, opts: { s
     // One round trip: BEGIN and, if asked, the statement timeout for this transaction only.
     const t = opts.statementTimeoutMs;
     await c.query(t === undefined ? 'BEGIN' : `BEGIN; SET LOCAL statement_timeout = ${localStatementTimeout(pool, t)}`);
+    const state: TxState = { hooks: [], locals: new Map() };
+    commitHooks.set(c, state);
     const out = await fn(c);
+    // Work deferred to the end of the transaction (the buffered ledger events). A failure rolls back.
+    for (const hook of state.hooks) await hook();
+    commitHooks.delete(c);
     try {
       await c.query('COMMIT');
     } catch (e) {
@@ -71,6 +76,36 @@ export async function tx<T>(pool: Pool, fn: (c: Client) => Promise<T>, opts: { s
     }
     throw e;
   } finally {
+    commitHooks.delete(c);
     c.release(broken);
   }
+}
+
+/**
+ * State of the transaction currently open on a pooled client. A fresh object per tx() call, removed when
+ * it ends (commit or rollback), so nothing can leak into the next transaction on the same connection.
+ */
+interface TxState {
+  hooks: Array<() => Promise<void>>;
+  locals: Map<symbol, unknown>;
+}
+const commitHooks = new WeakMap<Client, TxState>();
+
+/**
+ * Per-transaction value for `key`, created by `init` on first use. `init` may register a beforeCommit
+ * hook. Returns undefined if `c` is not inside tx(); the caller must then do its work at once.
+ */
+export function txLocal<T>(c: Client, key: symbol, init: () => T): T | undefined {
+  const s = commitHooks.get(c);
+  if (!s) return undefined;
+  if (!s.locals.has(key)) s.locals.set(key, init());
+  return s.locals.get(key) as T;
+}
+
+/** Register work to run inside the current transaction just before COMMIT. False if not inside tx(). */
+export function beforeCommit(c: Client, hook: () => Promise<void>): boolean {
+  const s = commitHooks.get(c);
+  if (!s) return false;
+  s.hooks.push(hook);
+  return true;
 }
