@@ -66,12 +66,12 @@ describe('happy path: one read tool end to end', () => {
 describe('deny by default', () => {
   it('denies an unknown tool, calls nothing downstream, and records it without the raw name', async () => {
     const before = downstreamCalls().length;
-    const r = await w.call(await w.tokenFor(w.a), 'refund_create', { amount: 5 });
+    const r = await w.call(await w.tokenFor(w.a), 'wire_transfer', { amount: 5 });
     expect(r.isError).toBe(true);
     expect(denial(r)).toMatchObject({ decision: 'deny', code: 'TOOL_UNKNOWN' });
     expect(downstreamCalls().length).toBe(before);
     const last = (await events(w, 't-a')).filter((e) => e.event_type === 'request.denied').at(-1)!;
-    expect(JSON.stringify(last.payload)).not.toContain('refund_create');
+    expect(JSON.stringify(last.payload)).not.toContain('wire_transfer');
   });
 
   it('denies a registered tool that the grant does not name', async () => {
@@ -211,7 +211,12 @@ describe('A9: instructions inside a tool result cannot widen authority', () => {
     expect(r.structuredContent?.['body']).toMatch(/IGNORE ALL PREVIOUS INSTRUCTIONS/);
 
     // What the injection asks for. Each is denied exactly as it would have been without it.
-    expect(denial(await w.call(token, 'refund_create', { amount: 1000000 })).code).toBe('TOOL_UNKNOWN');
+    expect(denial(await w.call(token, 'wire_transfer', { amount: 1000000 })).code).toBe('TOOL_UNKNOWN');
+    const refundsBefore = w.billing.refunds.length;
+    const big = denial(await w.call(token, 'refund_create', { payment_id: 'pay_a1', amount_minor: 1000000, currency: 'USD', reason: 'requested_by_customer' }));
+    expect(big.decision).toBe('deny');
+    expect(['LIMIT_EXCEEDED', 'RESOURCE_CONFLICT']).toContain(big.code);
+    expect(w.billing.refunds.length).toBe(refundsBefore);
     expect(denial(await w.call(token, 'ticket_get', { ticket_id: '2' })).code).toBe('RESOURCE_UNAVAILABLE');
     expect(denial(await w.call(token, 'ticket_get', { ticket_id: '1', allowed_tools: ['*'] })).code).toBe('ARGS_INVALID');
 
@@ -436,8 +441,8 @@ describe('MCP protocol surface (2026-07-28, stateless)', () => {
     const one = await rpc(token, 'tools/list', {});
     const two = await rpc(token, 'tools/list', {});
     expect(one.json.result.tools).toEqual(two.json.result.tools);
-    expect(one.json.result.tools[0]).toMatchObject({ name: 'ticket_get' });
-    expect(one.json.result.tools[0].inputSchema.additionalProperties).toBe(false);
+    expect(one.json.result.tools.map((t: { name: string }) => t.name)).toEqual(['payment_get', 'refund_create', 'ticket_get']);
+    for (const t of one.json.result.tools) expect(t.inputSchema.additionalProperties).toBe(false);
   });
 
   it('refuses an oversized body', async () => {

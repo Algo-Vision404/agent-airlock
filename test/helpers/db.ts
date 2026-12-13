@@ -14,6 +14,8 @@ export interface TestDb {
   /** The runtime role. This is what the gateway uses. */
   app: Pool;
   verifier: Pool;
+  /** The token exchange service's role. */
+  sts: Pool;
   close(): Promise<void>;
 }
 
@@ -32,7 +34,7 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
   await admin.query(`CREATE DATABASE ${name}`);
   await admin.end();
 
-  const { app: appPw, verifier: verifierPw } = inject('rolePasswords');
+  const { app: appPw, verifier: verifierPw, sts: stsPw } = inject('rolePasswords');
   const ownerUrl = withDb(adminUrl, name);
   await migrate({ ownerUrl });
 
@@ -41,6 +43,7 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
   const owner = createPool({ url: ownerUrl, max: 4, statementTimeoutMs: 10_000 });
   const app = createPool({ url: appUrl, max: 20 });
   const verifier = createPool({ url: verifierUrl, max: 2 });
+  const sts = createPool({ url: withDb(adminUrl, name, 'airlock_sts', stsPw), max: 4 });
   return {
     name,
     ownerUrl,
@@ -49,8 +52,9 @@ export async function createTestDb(adminUrl: string): Promise<TestDb> {
     owner,
     app,
     verifier,
+    sts,
     async close() {
-      await Promise.allSettled([app.end(), verifier.end(), owner.end()]);
+      await Promise.allSettled([app.end(), verifier.end(), sts.end(), owner.end()]);
       const a = new pg.Client({ connectionString: adminUrl });
       await a.connect();
       await a.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);

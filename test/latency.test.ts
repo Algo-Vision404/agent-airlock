@@ -49,7 +49,7 @@ const pct = (xs: number[], p: number) => {
 async function measure(n: number) {
   const principal = {
     tenantId: 't-a', agentId: 'agent-a', initiatorId: 'init-a', taskId: 'task-a', grantId: 'grant-a',
-    allowedTools: ['ticket_get'], grantExpiresAt: new Date(Date.now() + 3600_000),
+    allowedTools: ['ticket_get'], limits: {}, grantExpiresAt: new Date(Date.now() + 3600_000),
   };
   const added: number[] = [];
   for (let i = 0; i < n; i++) {

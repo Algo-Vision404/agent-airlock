@@ -9,7 +9,7 @@ declare module 'vitest' {
   export interface ProvidedContext {
     pgAdminUrl: string;
     /** Roles are cluster-wide, so they are created once per run with one password each. */
-    rolePasswords: { app: string; verifier: string };
+    rolePasswords: { app: string; verifier: string; sts: string };
   }
 }
 
@@ -17,11 +17,16 @@ declare module 'vitest' {
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
   container = await new PostgreSqlContainer('postgres:16-alpine').start();
   const url = container.getConnectionUri();
-  const rolePasswords = { app: randomBytes(16).toString('hex'), verifier: randomBytes(16).toString('hex') };
+  const rolePasswords = {
+    app: randomBytes(16).toString('hex'),
+    verifier: randomBytes(16).toString('hex'),
+    sts: randomBytes(16).toString('hex'),
+  };
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   await admin.query(`CREATE ROLE airlock_app LOGIN PASSWORD ${pg.escapeLiteral(rolePasswords.app)}`);
   await admin.query(`CREATE ROLE airlock_verifier LOGIN PASSWORD ${pg.escapeLiteral(rolePasswords.verifier)}`);
+  await admin.query(`CREATE ROLE airlock_sts LOGIN PASSWORD ${pg.escapeLiteral(rolePasswords.sts)}`);
   await admin.end();
   project.provide('pgAdminUrl', url);
   project.provide('rolePasswords', rolePasswords);
