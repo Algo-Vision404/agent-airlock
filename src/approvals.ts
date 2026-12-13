@@ -252,7 +252,7 @@ export class Dispatcher {
       // live resource state and code floors
       const target = await loadTarget(deps, p, tool);
       if (!target) return fail('RESOURCE_UNAVAILABLE');
-      const facts = await loadFacts(deps, contract, target, args, deadline).catch(() => undefined);
+      const facts = await loadFacts(deps, contract, target, args, deadline, p).catch(() => undefined);
       if (!facts?.owned) return fail('RESOURCE_UNAVAILABLE');
       if (contract.preconditions && !contract.preconditions(args, facts)) return fail('RESOURCE_CONFLICT');
       const cost = contract.cost?.(args);
@@ -293,7 +293,8 @@ export class Dispatcher {
         );
         if (used.rowCount !== 1) return 'APPROVAL_STALE';
         await appendEvent(c, p.tenantId, r.id, 'approval.consumed', { approval: r.approval_id });
-        const u = await c.query(`UPDATE actions SET state = 'dispatched' WHERE id = $1 AND state = 'authorized'`, [r.id]);
+        await c.query('UPDATE actions SET facts_ciphertext = $2 WHERE id = $1', [r.id, seal(dek, Buffer.from(jcs(facts.attrs as JsonValue), 'utf8'), `facts:${r.id}`)]);
+        const u = await c.query(`UPDATE actions SET state = 'dispatched', dispatched_at = now() WHERE id = $1 AND state = 'authorized'`, [r.id]);
         if (u.rowCount !== 1) throw new Error('claim failed');
         await appendEvent(c, p.tenantId, r.id, 'action.intent', {
           idempotency_key: r.id, tool: tool.gatewayName, tool_version: tool.version, server: tool.serverId, approval: r.approval_id,
@@ -305,7 +306,8 @@ export class Dispatcher {
       if (claimed !== 'ok') return fail(claimed);
 
       const authorized: Authorized = {
-        kind: 'authorized', actionId: r.id, tool, args, endpoint: target.endpoint, credential: target.credential,
+        kind: 'authorized', actionId: r.id, tool, args: contract.toUpstream ? contract.toUpstream(args, facts) : args,
+        endpoint: target.endpoint, credential: target.credential,
         upstreamName: contract.upstreamName, resultKey: dek,
       };
       return dispatch(deps, p, authorized);

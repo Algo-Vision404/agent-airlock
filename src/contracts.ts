@@ -21,6 +21,8 @@ export interface Facts {
 export interface FactsSpec {
   /** Upstream read tool that returns the resource. */
   readTool: string;
+  /** Server to read from, when it is not the tool's own server (email is sent by the outbox, about a ticket). */
+  server?: string;
   readArgs(args: Record<string, unknown>): Record<string, unknown>;
   /** Parse the downstream answer. `accountRef` is this tenant's downstream account, from our own table. */
   parse(structured: unknown, accountRef: string, args: Record<string, unknown>): Facts | undefined;
@@ -39,11 +41,23 @@ export interface ToolContract {
   cost?: (args: Record<string, unknown>) => { amountMinor: number; currency: string };
   /** Code-level checks against live facts that no policy can relax. False denies with RESOURCE_CONFLICT. */
   preconditions?: (args: Record<string, unknown>, facts: Facts) => boolean;
+  /**
+   * What is actually sent downstream, from the validated arguments and server-side facts. Lets the gateway
+   * add fields the agent must never set: a version fence, a recipient resolved from the ticket.
+   */
+  toUpstream?: (args: Record<string, unknown>, facts: Facts) => Record<string, unknown>;
+  /**
+   * Reconciliation read (ADR-0002): did this action's effect happen? ound true or false is a definite
+   * answer from the downstream; undefined means the read could not tell.
+   */
+  verify?: (read: (tool: string, args: Record<string, unknown>) => Promise<{ kind: string; structured?: unknown }>,
+            args: Record<string, unknown>, before: Record<string, FactValue>, actionId: string) => Promise<{ found: boolean; result?: unknown } | undefined>;
 }
 
 // ------------------------------------------------------------------ resources
 
-const TicketRow = z.object({ id: z.string(), account: z.string(), status: z.string(), requester_email: z.string() }).loose();
+const TicketRow = z.object({ id: z.string(), account: z.string(), status: z.string(), requester_email: z.string(),
+                              priority: z.string().optional(), updated_at: z.string().optional() }).loose();
 const ticketFacts: FactsSpec = {
   readTool: 'ticket_get',
   readArgs: (a) => ({ ticket_id: a['ticket_id'] }),
@@ -54,11 +68,11 @@ const ticketFacts: FactsSpec = {
       owned: r.data.id === args['ticket_id'] && r.data.account === accountRef,
       kind: 'ticket',
       resourceId: r.data.id,
-      attrs: { status: r.data.status },
+      attrs: { status: r.data.status, priority: r.data.priority ?? 'normal', updated_at: r.data.updated_at ?? '' },
       subject: { kind: 'email', identifier: r.data.requester_email },
     };
   },
-  cedarAttrs: { status: 'String' },
+  cedarAttrs: { status: 'String', priority: 'String', updated_at: 'String' },
 };
 
 const PaymentRow = z
@@ -93,7 +107,8 @@ const paymentFacts: FactsSpec = {
 // ------------------------------------------------------------------ tools
 
 const ticketId = z.string().regex(/^[0-9]{1,12}$/);
-const paymentId = z.string().regex(/^pay_[A-Za-z0-9]{1,32}$/);
+// pay_: the mock billing server. pi_: Stripe PaymentIntents.
+const paymentId = z.string().regex(/^(pay|pi)_[A-Za-z0-9]{1,40}$/);
 
 const ticketGet: ToolContract = {
   id: 'ticket_get.v1',
@@ -127,7 +142,56 @@ const refundCreate: ToolContract = {
     a['currency'] === f.attrs['currency'] && (a['amount_minor'] as number) <= (f.attrs['remaining_minor'] as number),
 };
 
-const registry = new Map<string, ToolContract>([ticketGet, paymentGet, refundCreate].map((c) => [c.id, c]));
+// Refunds: a lookup by idempotency key answers "did this refund happen" after an unknown outcome.
+refundCreate.verify = async (read, args, _before, actionId) => {
+  const r = await read('refund_lookup', { payment_id: args['payment_id'], idempotency_key: actionId });
+  if (r.kind !== 'ok') return undefined;
+  const s = r.structured as { found?: unknown; refund?: unknown } | undefined;
+  if (typeof s?.found !== 'boolean') return undefined;
+  return s.found ? { found: true, result: s.refund } : { found: false };
+};
+
+const ticketStatus = z.enum(['new', 'open', 'pending', 'hold', 'solved']);
+const ticketPriority = z.enum(['low', 'normal', 'high', 'urgent']);
+const ticketUpdate: ToolContract = {
+  id: 'ticket_update.v1',
+  upstreamName: 'ticket_update',
+  schema: z
+    .strictObject({ ticket_id: ticketId, status: ticketStatus.optional(), priority: ticketPriority.optional() })
+    .refine((a) => a.status !== undefined || a.priority !== undefined) as unknown as z.ZodObject,
+  facts: ticketFacts,
+  cedarArgs: { status: 'String', priority: 'String' },
+  // The version fence comes from the gateway's own read, never from the agent.
+  toUpstream: (a, f) => ({ ...a, expected_updated_at: f.attrs['updated_at'] }),
+  // Did our update land? Read the ticket: our values present means yes. Unchanged since the fence and the
+  // in-flight horizon passed means no (a late arrival would now fail the fence only if the ticket changed,
+  // so the caller also waits out the horizon). Anything else cannot be told apart.
+  async verify(read, args, before) {
+    const r = await read('ticket_get', { ticket_id: args['ticket_id'] });
+    if (r.kind !== 'ok') return undefined;
+    const live = r.structured as Record<string, unknown>;
+    const wanted = (['status', 'priority'] as const).filter((k) => args[k] !== undefined);
+    if (wanted.every((k) => live[k] === args[k])) return { found: true, result: { ticket_id: args['ticket_id'], applied: Object.fromEntries(wanted.map((k) => [k, args[k]])), updated_at: live['updated_at'] } };
+    if (live['updated_at'] === before['updated_at']) return { found: false };
+    return undefined;
+  },
+};
+
+const emailSend: ToolContract = {
+  id: 'email_send.v1',
+  upstreamName: 'email_send',
+  schema: z.strictObject({
+    ticket_id: ticketId,
+    // No recipient field: the gateway sends only to the ticket's requester (ADR-0007).
+    subject: z.string().min(1).max(200).regex(/^[^\r\n]*$/),
+    body: z.string().min(1).max(10_000),
+  }),
+  facts: { ...ticketFacts, server: 'ticketing' },
+  cedarArgs: {},
+  toUpstream: (a, f) => ({ to: f.subject?.identifier, subject: a['subject'], body: a['body'], ticket_id: a['ticket_id'] }),
+};
+
+const registry = new Map<string, ToolContract>([ticketGet, paymentGet, refundCreate, ticketUpdate, emailSend].map((c) => [c.id, c]));
 
 export function getContract(id: string): ToolContract | undefined {
   return registry.get(id);
@@ -165,6 +229,8 @@ export function parseArgs(c: ToolContract, raw: unknown): ParseResult {
 export function identityValues(pointers: readonly string[], args: Record<string, unknown>, subject: string): string[] {
   return pointers.map((p) => {
     if (p === 'facts:subject') return `subject=${subject}`;
+    // keys: the set of fields being written (ticket_update: changing status and changing priority are different identities)
+    if (p === 'keys:') return `keys=${Object.keys(args).filter((k) => !/_id$/.test(k)).sort().join(',')}`;
     const m = /^\/([a-z_][a-z0-9_]*)$/.exec(p);
     if (!m) throw new Error('bad identity pointer');
     const v = args[m[1]!];

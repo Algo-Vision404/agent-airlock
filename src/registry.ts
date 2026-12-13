@@ -24,6 +24,7 @@ export interface ToolRow {
   reconciliationSpec: ReconciliationSpec | null;
   /** Role an approver must hold. A tool without one cannot be approved: approval_required then denies. */
   approvalRole: string | null;
+  recoverySpec: Record<string, unknown> | null;
 }
 
 /** Declared per write tool at acceptance (ADR-0002, ADR-0005). */
@@ -31,6 +32,12 @@ export interface ReconciliationSpec {
   idempotency_support: 'by_key' | 'read_to_verify' | 'none';
   /** Proof kinds this connector can give for ailed. explicit_rejection: a tool error has no effect. */
   non_execution_proof: ('explicit_rejection' | 'key_lookup_after_horizon' | 'fenced')[];
+  /** How long the downstream remembers an idempotency key. After that a same-key retry is a new request. */
+  key_retention_seconds?: number;
+  /** In-flight horizon: request timeout + downstream max processing + clock skew margin. */
+  horizon_seconds?: number;
+  /** The downstream reports a proven partial effect as a structured error ({partial: true, applied}). */
+  reports_partial?: boolean;
 }
 
 export type Resolution =
@@ -55,10 +62,11 @@ interface Row {
   dedupe_mode: 'effect' | 'unresolved' | null;
   reconciliation_spec: ReconciliationSpec | null;
   approval_role: string | null;
+  recovery_spec: Record<string, unknown> | null;
 }
 
 const COLS = `id, server_id, name, gateway_name, version, input_schema, description, description_hash,
-              contract_id, risk, category, status, identity_fields, dedupe_mode, reconciliation_spec, approval_role`;
+              contract_id, risk, category, status, identity_fields, dedupe_mode, reconciliation_spec, approval_role, recovery_spec`;
 
 function toTool(r: Row): ToolRow {
   return {
@@ -78,7 +86,14 @@ function toTool(r: Row): ToolRow {
     dedupeMode: r.dedupe_mode,
     reconciliationSpec: r.reconciliation_spec,
     approvalRole: r.approval_role,
+    recoverySpec: r.recovery_spec,
   };
+}
+
+/** A specific tool version, whatever its status (for reconciling or compensating actions taken with it). */
+export async function getToolById(pool: Pool | Client, id: number): Promise<ToolRow | undefined> {
+  const r = await pool.query<Row>(`SELECT ${COLS} FROM tool_definitions WHERE id = $1`, [id]);
+  return r.rows[0] ? toTool(r.rows[0]) : undefined;
 }
 
 /** Hash over everything an upstream can change about how a tool looks or behaves to a caller. */

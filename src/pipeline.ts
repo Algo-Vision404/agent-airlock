@@ -83,6 +83,7 @@ export const DENY_HINTS = {
   UPSTREAM_UNREACHABLE: 'The downstream system could not be reached. Nothing was executed.',
   UPSTREAM_TIMEOUT: 'The downstream system did not answer in time.',
   OUTCOME_UNKNOWN: 'The outcome is not known yet. Do not retry; check the action status.',
+  OUTCOME_PARTIAL: 'Part of the change was applied. A human has been asked to review it.',
   OUTCOME_NOT_RECORDED: 'The result could not be recorded, so it was not returned.',
   RESULT_TOO_LARGE: 'The result is larger than this gateway returns.',
 } as const;
@@ -256,7 +257,7 @@ async function decide(
   // load resource facts, server-side, under this tenant's own downstream credential
   const target = await loadTarget(deps, p, tool);
   if (!target) throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
-  const facts = await loadFacts(deps, contract, target, args, deadline).catch(() => undefined);
+  const facts = await loadFacts(deps, contract, target, args, deadline, p).catch(() => undefined);
   if (!facts || !facts.owned)
     throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
   const resourceRef = pseudonym(pkey, facts.kind, facts.resourceId);
@@ -309,7 +310,7 @@ export interface Target {
   accountRef: string;
 }
 
-export async function loadTarget(deps: PipelineDeps, p: Principal, tool: ToolRow): Promise<Target | undefined> {
+export async function loadTarget(deps: PipelineDeps, p: Principal, tool: Pick<ToolRow, 'serverId'>): Promise<Target | undefined> {
   const acct = await deps.pool.query<{ account_ref: string; credential_ref: string; endpoint: string }>(
     `SELECT da.account_ref, da.credential_ref, s.endpoint
        FROM downstream_accounts da JOIN tool_servers s ON s.id = da.server_id
@@ -328,10 +329,14 @@ export async function loadTarget(deps: PipelineDeps, p: Principal, tool: ToolRow
 export async function loadFacts(
   deps: PipelineDeps,
   contract: ToolContract,
-  t: Target,
+  toolTarget: Target,
   args: Record<string, unknown>,
   deadline: Deadline,
+  p?: Principal,
 ): Promise<Facts | undefined> {
+  // Facts come from the contract's facts server when it names one (with this tenant's credential there).
+  const t = contract.facts.server && p ? await loadTarget(deps, p, { serverId: contract.facts.server }) : toolTarget;
+  if (!t) return undefined;
   const r = await deps.connector.call({
     endpoint: t.endpoint,
     credential: t.credential,
@@ -528,11 +533,16 @@ async function decideWrite(
     ...decidedPayload(p, tool, decision.policyVersion, resourceRef, subject),
     ...(cost ? { amount_minor: cost.amountMinor, currency: cost.currency } : {}),
   });
+  // the resource as it was before this write, kept for reconciliation and compensation
+  await c.query('UPDATE actions SET facts_ciphertext = $2 WHERE id = $1', [
+    actionId,
+    seal(dek, Buffer.from(jcs(facts.attrs as JsonValue), 'utf8'), `facts:${actionId}`),
+  ]);
   await markDispatched(c, p, tool, actionId);
   deadline.check();
   return {
-    kind: 'authorized', actionId, tool, args, endpoint: target.endpoint, credential: target.credential,
-    upstreamName: contract.upstreamName, resultKey: dek,
+    kind: 'authorized', actionId, tool, args: contract.toUpstream ? contract.toUpstream(args, facts) : args,
+    endpoint: target.endpoint, credential: target.credential, upstreamName: contract.upstreamName, resultKey: dek,
   };
 }
 
@@ -543,8 +553,8 @@ export async function lockAuthority(c: Client, p: Principal): Promise<'ok' | 'sh
   return 'GRANT_INVALID';
 }
 
-async function markDispatched(c: Client, p: Principal, tool: ToolRow, actionId: string): Promise<void> {
-  const u = await c.query(`UPDATE actions SET state = 'dispatched' WHERE id = $1 AND state = 'authorized'`, [actionId]);
+export async function markDispatched(c: Client, p: Principal, tool: ToolRow, actionId: string): Promise<void> {
+  const u = await c.query(`UPDATE actions SET state = 'dispatched', dispatched_at = now() WHERE id = $1 AND state = 'authorized'`, [actionId]);
   if (u.rowCount !== 1) throw new Error('claim failed');
   await appendEvent(c, p.tenantId, actionId, 'action.intent', {
     idempotency_key: actionId,
@@ -648,10 +658,14 @@ async function recordRequestDenied(pool: Pool, p: Principal, code: string, toolR
  * - A write's tool error is failed only if the connector declares `explicit_rejection`; otherwise unknown.
  * - Any timeout or transport error after send on a write: unknown. Never failed.
  */
-export function classify(tool: ToolRow, r: ConnectorResult | undefined, e: unknown): { state: 'succeeded' | 'failed' | 'unknown'; code?: Code } {
+export function classify(tool: ToolRow, r: ConnectorResult | undefined, e: unknown): { state: 'succeeded' | 'failed' | 'unknown' | 'partial'; code?: Code } {
   if (r?.kind === 'ok') return { state: 'succeeded' };
   if (r?.kind === 'tool_error') {
     if (tool.risk === 'read') return { state: 'failed', code: 'UPSTREAM_ERROR' };
+    // A proven partial effect, reported in a structured way by a connector that declares it can.
+    const s = r.structured as { partial?: unknown; applied?: unknown } | undefined;
+    if (tool.reconciliationSpec?.reports_partial && s?.partial === true && s.applied && typeof s.applied === 'object')
+      return { state: 'partial', code: 'OUTCOME_PARTIAL' };
     return tool.reconciliationSpec?.non_execution_proof.includes('explicit_rejection')
       ? { state: 'failed', code: 'UPSTREAM_REJECTED' }
       : { state: 'unknown', code: 'OUTCOME_UNKNOWN' };
@@ -678,6 +692,7 @@ export async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized):
     error = e;
   }
   const { state, code } = classify(a.tool, result, error);
+  const keep = (state === 'succeeded' && result?.kind === 'ok') || state === 'partial';
   let bytes = 0;
   let tooLarge = false;
   if (result?.kind === 'ok') {
@@ -687,16 +702,26 @@ export async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized):
 
   try {
     await tx(deps.pool, async (c) => {
-      await c.query(`UPDATE actions SET state = $2 WHERE id = $1 AND state = 'dispatched'`, [a.actionId, state]);
-      // A write's result is kept, encrypted under the subject key, so the status tool can return it later.
-      if (state === 'succeeded' && result?.kind === 'ok' && a.resultKey && !tooLarge)
+      // The recovery worker may have moved a slow call to `unknown` meanwhile. A late answer is then evidence
+      // for reconciliation; anything already resolved is left alone.
+      const cur = (await c.query<{ state: string }>('SELECT state FROM actions WHERE id = $1 FOR UPDATE', [a.actionId])).rows[0]?.state;
+      if (cur !== 'dispatched' && cur !== 'unknown') return;
+      if (cur === 'unknown' && state === 'unknown') return;
+      if (cur === 'unknown') await c.query(`UPDATE actions SET outcome_proof = 'late_response' WHERE id = $1`, [a.actionId]);
+      await c.query('UPDATE actions SET state = $2 WHERE id = $1', [a.actionId, state]);
+      // A write's result (or proven partial effect) is kept, encrypted under the subject key, for the status
+      // tool and for compensation.
+      if (keep && result && a.resultKey && !tooLarge)
         await c.query('UPDATE actions SET result_ciphertext = $2 WHERE id = $1', [
           a.actionId,
           seal(a.resultKey, Buffer.from(JSON.stringify(result.structured ?? null), 'utf8'), `result:${a.actionId}`),
         ]);
       // Budget follows the outcome: committed on success, released on proven non-execution, held while unknown.
-      if (state === 'succeeded') await c.query('SELECT commit_reservations($1)', [a.actionId]);
+      if (state === 'succeeded' || state === 'partial') await c.query('SELECT commit_reservations($1)', [a.actionId]);
+      if (state === 'partial') await c.query('UPDATE actions SET needs_human = true WHERE id = $1', [a.actionId]);
       if (state === 'failed') await c.query('SELECT release_reservations($1)', [a.actionId]);
+      // unknown: schedule reconciliation (ADR-0015)
+      if (state === 'unknown') await c.query(`UPDATE actions SET next_reconcile_at = now() + interval '5 seconds' WHERE id = $1`, [a.actionId]);
       await appendEvent(c, p.tenantId, a.actionId, state === 'unknown' ? 'action.unknown' : 'action.outcome', {
         outcome: state,
         ...(code ? { code } : {}),
@@ -716,5 +741,6 @@ export async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized):
     return { kind: 'ok', actionId: a.actionId, content: result.content, structured: result.structured };
   }
   if (state === 'unknown') return { kind: 'unknown', actionId: a.actionId };
+  if (state === 'partial') return { kind: 'failed', code: 'OUTCOME_PARTIAL', actionId: a.actionId };
   return { kind: 'failed', code: code ?? 'UPSTREAM_ERROR', actionId: a.actionId };
 }

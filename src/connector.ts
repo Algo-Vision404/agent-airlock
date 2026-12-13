@@ -26,7 +26,7 @@ export interface ConnectorCall extends ConnectorTarget {
 
 export type ConnectorResult =
   | { kind: 'ok'; content: unknown[]; structured: unknown }
-  | { kind: 'tool_error'; content: unknown[] };
+  | { kind: 'tool_error'; content: unknown[]; structured?: unknown };
 
 /**
  * Where a failure happened relative to the request leaving the process. `before_send` is proof of
@@ -98,7 +98,7 @@ export class McpUpstreamConnector implements Connector {
         { timeout: input.timeoutMs },
       );
       const content = Array.isArray((r as { content?: unknown }).content) ? ((r as { content: unknown[] }).content) : [];
-      if ((r as { isError?: boolean }).isError) return { kind: 'tool_error', content };
+      if ((r as { isError?: boolean }).isError) return { kind: 'tool_error', content, structured: (r as { structuredContent?: unknown }).structuredContent };
       return { kind: 'ok', content, structured: (r as { structuredContent?: unknown }).structuredContent };
     } catch (e) {
       const timedOut = /timed? ?out|timeout|abort/i.test(errMsg(e));
