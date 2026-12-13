@@ -36,6 +36,8 @@ billing.payments.set('pay_a1', { id: 'pay_a1', account: 'acct-a', customer_email
 for (let i = 0; i < 10_000; i++)
   billing.payments.set(`pay_l${i}`, { id: `pay_l${i}`, account: 'acct-a', customer_email: `load${i % 500}@example.com`, amount_minor: 10_000, currency: 'USD', refunded_minor: 0 });
 for (let i = 1000; i < 11_000; i++) ticket(String(i), 'acct-a', 'Load', 'load ticket', `ticket${i % 500}@example.com`);
+// tickets the smoke test can use fresh per run (another task touching the same ticket forces approval)
+for (let i = 20_000; i < 20_200; i++) ticket(String(i), 'acct-a', 'Smoke', 'smoke ticket', `smoke${i}@example.com`);
 // a pool of payments so the smoke test can use a fresh one per run
 for (let i = 0; i < 200; i++)
   billing.payments.set(`pay_s${i}`, { id: `pay_s${i}`, account: 'acct-a', customer_email: `smoke${i}@example.com`, amount_minor: 10_000, currency: 'USD', refunded_minor: 0 });

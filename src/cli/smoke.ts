@@ -27,6 +27,8 @@ async function call(name: string, args: Record<string, unknown>) {
 // a payment no earlier run has touched (the mock seeds pay_s0..pay_s199)
 const paymentId = `pay_s${Math.floor(Math.random() * 200)}`;
 const refund = (amount_minor: number) => ({ payment_id: paymentId, amount_minor, currency: 'USD', reason: 'requested_by_customer' });
+// likewise a ticket no earlier run has written to (the mock seeds 20000..20199); ticket 1 is read only
+const ticketId = String(20_000 + Math.floor(Math.random() * 200));
 
 const results = {
   own_ticket: await call('ticket_get', { ticket_id: '1' }),
@@ -36,9 +38,9 @@ const results = {
   same_refund_again: await call('refund_create', refund(1500)),
   refund_1501_same_payment: await call('refund_create', refund(1501)),
   refund_over_lead_limit: await call('refund_create', refund(3500)),
-  ticket_set_pending: await call('ticket_update', { ticket_id: '1', status: 'pending' }),
-  email_to_requester_queued: await call('email_send', { ticket_id: '1', subject: 'Your refund', body: 'It is on its way.' }),
-  email_with_recipient_arg: await call('email_send', { ticket_id: '1', subject: 'x', body: 'y', to: 'someone@evil.example' }),
+  ticket_set_pending: await call('ticket_update', { ticket_id: ticketId, status: 'pending' }),
+  email_to_requester_queued: await call('email_send', { ticket_id: ticketId, subject: 'Your refund', body: 'It is on its way.' }),
+  email_with_recipient_arg: await call('email_send', { ticket_id: ticketId, subject: 'x', body: 'y', to: 'someone@evil.example' }),
 };
 // Approve the pending refund out of band, as the seeded approver on the web page, then wait for dispatch.
 const pendingId = await (async () => {
@@ -63,9 +65,17 @@ const login = await fetch(`${approvals}/login`, {
 });
 const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
 const list = await (await fetch(`${approvals}/approvals`, { headers: { cookie } })).text();
-const approvalId = [...list.matchAll(/\/approvals\/([0-9a-f-]{36})/g)].map((m) => m[1]!).at(-1) ?? '';
-const page = await (await fetch(`${approvals}/approvals/${approvalId}`, { headers: { cookie } })).text();
-const csrf = /name="csrf" value="([^"]+)"/.exec(page)?.[1] ?? '';
+// Earlier runs may have left approvals open: pick the open one for this run's payment.
+let approvalId = '';
+let csrf = '';
+for (const id of [...list.matchAll(/\/approvals\/([0-9a-f-]{36})/g)].map((m) => m[1]!)) {
+  const page = await (await fetch(`${approvals}/approvals/${id}`, { headers: { cookie } })).text();
+  const token = /name="csrf" value="([^"]+)"/.exec(page)?.[1];
+  if (token && page.includes(paymentId)) {
+    approvalId = id;
+    csrf = token;
+  }
+}
 const decided = await fetch(`${approvals}/approvals/${approvalId}/decision`, {
   method: 'POST', headers: { cookie, origin: approvals, 'content-type': 'application/x-www-form-urlencoded' },
   body: new URLSearchParams({ csrf, decision: 'approve' }).toString(),

@@ -33,7 +33,7 @@
         "migrate": "tsx src/cli/migrate.ts",
         "dev:env": "tsx src/cli/dev-env.ts",
         "dev:token": "tsx --env-file=.env src/cli/dev-token.ts",
-        "smoke": "tsx src/cli/smoke.ts",
+        "smoke": "tsx --env-file=.env src/cli/smoke.ts",
         "dev:exchange": "tsx --env-file=.env src/cli/dev-exchange.ts",
         "compensate": "tsx --env-file=.env src/cli/compensate.ts",
         "load": "tsx --env-file=.env src/cli/load.ts",
