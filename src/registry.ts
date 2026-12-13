@@ -19,6 +19,16 @@ export interface ToolRow {
   risk: Risk;
   category: string;
   status: 'active' | 'quarantined' | 'superseded' | 'rejected';
+  identityFields: string[] | null;
+  dedupeMode: 'effect' | 'unresolved' | null;
+  reconciliationSpec: ReconciliationSpec | null;
+}
+
+/** Declared per write tool at acceptance (ADR-0002, ADR-0005). */
+export interface ReconciliationSpec {
+  idempotency_support: 'by_key' | 'read_to_verify' | 'none';
+  /** Proof kinds this connector can give for ailed. explicit_rejection: a tool error has no effect. */
+  non_execution_proof: ('explicit_rejection' | 'key_lookup_after_horizon' | 'fenced')[];
 }
 
 export type Resolution =
@@ -39,10 +49,13 @@ interface Row {
   risk: Risk;
   category: string;
   status: ToolRow['status'];
+  identity_fields: string[] | null;
+  dedupe_mode: 'effect' | 'unresolved' | null;
+  reconciliation_spec: ReconciliationSpec | null;
 }
 
 const COLS = `id, server_id, name, gateway_name, version, input_schema, description, description_hash,
-              contract_id, risk, category, status`;
+              contract_id, risk, category, status, identity_fields, dedupe_mode, reconciliation_spec`;
 
 function toTool(r: Row): ToolRow {
   return {
@@ -58,6 +71,9 @@ function toTool(r: Row): ToolRow {
     risk: r.risk,
     category: r.category,
     status: r.status,
+    identityFields: r.identity_fields,
+    dedupeMode: r.dedupe_mode,
+    reconciliationSpec: r.reconciliation_spec,
   };
 }
 
@@ -228,7 +244,7 @@ export interface RegisterToolSpec {
   acceptedBy: string;
   identityFields?: string[];
   dedupeMode?: 'effect' | 'unresolved';
-  reconciliationSpec?: Record<string, unknown>;
+  reconciliationSpec?: ReconciliationSpec;
   recoverySpec?: Record<string, unknown>;
 }
 

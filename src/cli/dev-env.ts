@@ -28,6 +28,8 @@ const lines = {
   // Dev only: lets `pnpm dev:token` mint agent tokens. A real deployment has no private key here.
   AIRLOCK_DEV_TOKEN_PRIVATE_JWK: priv,
   AIRLOCK_PSEUDONYM_KEY: hex(32),
+  AIRLOCK_LOCAL_WRAP_KEY: hex(32),
+  AIRLOCK_STS_DB_PASSWORD: hex(16),
   MOCK_TICKETING_KEY_A: keyA,
   MOCK_TICKETING_KEY_B: keyB,
   MOCK_TICKETING_KEY_SERVICE: keyService,

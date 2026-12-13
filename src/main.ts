@@ -4,7 +4,8 @@ import { McpUpstreamConnector } from './connector.js';
 import { createPool } from './db.js';
 import { createGatewayServer } from './http.js';
 import { createGatewayHandler } from './mcp.js';
-import { GrantOnlyPolicy } from './policy.js';
+import { LocalKeyService } from './crypto.js';
+import { CedarPolicyEngine } from './policy.js';
 import { Registry } from './registry.js';
 import { EnvSecretProvider } from './secrets.js';
 
@@ -21,9 +22,10 @@ const log = (event: string, fields: Record<string, unknown>) =>
 const handler = createGatewayHandler({
   pool,
   registry,
-  policy: new GrantOnlyPolicy(),
+  policy: new CedarPolicyEngine(pool),
   connector,
   secrets,
+  keys: new LocalKeyService(cfg.localWrapKey),
   pseudonymMaster: cfg.pseudonymMaster,
   config: cfg.pipeline,
   log: (step, info) => log('pipeline_error', { step, name: info.name, code: info.code }),

@@ -9,6 +9,7 @@ const applied = await migrate({
   ownerUrl,
   rolePasswords: {
     ...(process.env['AIRLOCK_APP_DB_PASSWORD'] ? { airlock_app: process.env['AIRLOCK_APP_DB_PASSWORD'] } : {}),
+    ...(process.env['AIRLOCK_STS_DB_PASSWORD'] ? { airlock_sts: process.env['AIRLOCK_STS_DB_PASSWORD'] } : {}),
     ...(process.env['AIRLOCK_VERIFIER_DB_PASSWORD']
       ? { airlock_verifier: process.env['AIRLOCK_VERIFIER_DB_PASSWORD'] }
       : {}),

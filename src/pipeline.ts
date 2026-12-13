@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { Principal } from './authn.js';
-import { hmacSha256, pseudonym } from './canonical.js';
-import { ConnectorError, type Connector } from './connector.js';
-import { getContract, parseArgs } from './contracts.js';
+import { hmacSha256, jcs, pseudonym } from './canonical.js';
+import { ConnectorError, type Connector, type ConnectorResult } from './connector.js';
+import { getContract, identityValues, parseArgs, type FactValue, type Facts, type ToolContract } from './contracts.js';
+import { seal, type KeyService } from './crypto.js';
 import { tx, type Client, type Pool } from './db.js';
-import { loadTicketFacts } from './facts.js';
-import { appendEvent } from './ledger.js';
-import type { PolicyEngine } from './policy.js';
+import { appendEvent, type JsonValue } from './ledger.js';
+import type { Decision, PolicyEngine } from './policy.js';
 import type { Registry, ToolRow } from './registry.js';
 import type { SecretProvider } from './secrets.js';
+import { lockSubjectKey, resolveSubject } from './subjects.js';
 
 export interface PipelineConfig {
   /** Ceiling for everything before the intent commit. Exceeding it denies. */
@@ -33,13 +34,13 @@ export interface PipelineDeps {
   policy: PolicyEngine;
   connector: Connector;
   secrets: SecretProvider;
-  /** Master key for ledger pseudonyms. Per-tenant keys are derived from it. */
+  keys: KeyService;
+  /** Master secret for keyed hashes (pseudonyms, identity keys, fingerprints). Per-tenant keys are derived. */
   pseudonymMaster: Buffer;
   config: PipelineConfig;
   /**
    * Internal failure sink. Receives the step and a class name. The message is included only when
-   * includeErrorMessages is set (tests): database messages can quote row values, so production
-   * logging must not carry them.
+   * `includeErrorMessages` is set (tests): database messages can quote row values.
    */
   log?: (step: string, info: { name: string; code?: string; message?: string }) => void;
   includeErrorMessages?: boolean;
@@ -53,17 +54,26 @@ export const DENY_HINTS = {
   TOOL_NOT_PERMITTED: 'This agent is not permitted to use this tool for this task.',
   ARGS_INVALID: 'The arguments do not match the tool contract.',
   RESOURCE_UNAVAILABLE: 'The requested resource is not available to this agent.',
-  WRITE_NOT_ENABLED: 'Write actions are not enabled.',
+  RESOURCE_CONFLICT: 'The request does not fit the current state of the resource.',
+  SUBJECT_UNRESOLVED: 'The person this action concerns could not be determined.',
+  LIMIT_EXCEEDED: 'This exceeds the per-call limit for this task.',
+  BUDGET_EXCEEDED: 'This exceeds the remaining budget.',
+  BUDGET_UNCONFIGURED: 'No budget covers this action.',
+  ACTION_UNRESOLVED: 'An earlier action on the same target in this task is not resolved yet.',
   POLICY_DENIED: 'Policy does not permit this action.',
-  APPROVAL_UNSUPPORTED: 'This action needs approval, which is not available yet.',
+  POLICY_ERROR: 'Policy could not be evaluated. Nothing was executed.',
+  POLICY_UNAVAILABLE: 'No policy is active for this tenant.',
+  APPROVAL_UNSUPPORTED: 'This action needs human approval, which is not available yet.',
   AGENT_DISABLED: 'This agent or task is not active.',
   GRANT_INVALID: 'The grant for this task is no longer valid.',
   DECISION_TIMEOUT: 'The decision could not be made in time. Nothing was executed.',
   DECISION_ERROR: 'The decision could not be made. Nothing was executed.',
   LEDGER_UNAVAILABLE: 'Evidence could not be recorded. Nothing was executed.',
   UPSTREAM_ERROR: 'The downstream system reported an error.',
+  UPSTREAM_REJECTED: 'The downstream system rejected the request. Nothing was changed.',
   UPSTREAM_UNREACHABLE: 'The downstream system could not be reached. Nothing was executed.',
   UPSTREAM_TIMEOUT: 'The downstream system did not answer in time.',
+  OUTCOME_UNKNOWN: 'The outcome is not known yet. Do not retry; check the action status.',
   OUTCOME_NOT_RECORDED: 'The result could not be recorded, so it was not returned.',
   RESULT_TOO_LARGE: 'The result is larger than this gateway returns.',
 } as const;
@@ -72,12 +82,15 @@ export type Code = keyof typeof DENY_HINTS;
 export type CallOutcome =
   | { kind: 'ok'; actionId: string; content: unknown[]; structured: unknown }
   | { kind: 'denied'; code: Code; actionId?: string }
-  | { kind: 'failed'; code: Code; actionId: string };
+  | { kind: 'failed'; code: Code; actionId: string }
+  | { kind: 'unknown'; actionId: string }
+  | { kind: 'duplicate'; actionId: string; state: string }
+  | { kind: 'shadow'; actionId: string; wouldBe: 'permit' | 'deny' | 'approval_required'; code?: Code };
 
 class DeadlineError extends Error {}
 class StepDenied extends Error {
   actionId?: string;
-  constructor(readonly code: Code, readonly tool?: ToolRow) {
+  constructor(readonly code: Code) {
     super(code);
   }
   withAction(id: string): this {
@@ -85,11 +98,16 @@ class StepDenied extends Error {
     return this;
   }
 }
+/** Thrown inside the decision transaction to roll it back, then recorded as a denial in a fresh one. */
+class RollbackDenied extends Error {
+  constructor(readonly code: Code, readonly forceReason?: string) {
+    super(code);
+  }
+}
 
 /**
- * The decision deadline is checked by the decision code itself, not raced from outside. A race would
- * return a denial while the decision kept running and could still commit an intent for a call that
- * never happens. Here the last check is inside the intent transaction, before COMMIT.
+ * The decision deadline is checked by the decision code itself (ADR-0010). The last check is inside the
+ * intent transaction, before COMMIT, so a timed-out decision never leaves an intent behind.
  */
 class Deadline {
   private readonly at: number;
@@ -105,14 +123,15 @@ class Deadline {
 }
 
 interface Authorized {
+  kind: 'authorized';
   actionId: string;
   tool: ToolRow;
   args: Record<string, unknown>;
   endpoint: string;
   credential: string;
   upstreamName: string;
-  resourcePseudonym: string;
 }
+type Early = { kind: 'early'; outcome: CallOutcome };
 
 export async function handleToolCall(
   deps: PipelineDeps,
@@ -120,19 +139,18 @@ export async function handleToolCall(
   rawName: unknown,
   rawArgs: unknown,
 ): Promise<CallOutcome> {
-  let auth: Authorized;
+  let d: Authorized | Early;
   try {
-    auth = await decide(deps, principal, rawName, rawArgs, new Deadline(deps.config.decisionDeadlineMs));
+    d = await decide(deps, principal, rawName, rawArgs, new Deadline(deps.config.decisionDeadlineMs));
   } catch (e) {
     if (!(e instanceof StepDenied) && !(e instanceof DeadlineError)) report(deps, 'decide', e);
-    const out = mapDecisionFailure(e);
     if (e instanceof DeadlineError) {
-      // Best effort: record that a request timed out. If the ledger is the slow part this fails too.
       await recordRequestDenied(deps.pool, principal, 'DECISION_TIMEOUT', 'n/a').catch(() => {});
     }
-    return out;
+    return mapDecisionFailure(e);
   }
-  return dispatch(deps, principal, auth);
+  if (d.kind === 'early') return d.outcome;
+  return dispatch(deps, principal, d);
 }
 
 function report(deps: PipelineDeps, step: string, e: unknown): void {
@@ -160,8 +178,9 @@ function isDbFailure(e: unknown): boolean {
   );
 }
 
-function pseudoKey(deps: PipelineDeps, tenantId: string): Buffer {
-  return hmacSha256(deps.pseudonymMaster, `ledger-pseudonym:${tenantId}`);
+/** Per-tenant derived keys. Each purpose gets its own key so one value cannot be confirmed via another. */
+function tenantKey(deps: PipelineDeps, tenantId: string, purpose: 'pseudonym' | 'identity' | 'args' | 'subject-id'): Buffer {
+  return hmacSha256(deps.pseudonymMaster, `${purpose}:${tenantId}`);
 }
 
 // ------------------------------------------------------------------------------ decision path
@@ -172,14 +191,14 @@ async function decide(
   rawName: unknown,
   rawArgs: unknown,
   deadline: Deadline,
-): Promise<Authorized> {
-  const key = pseudoKey(deps, p.tenantId);
+): Promise<Authorized | Early> {
+  const pkey = tenantKey(deps, p.tenantId, 'pseudonym');
   const name = typeof rawName === 'string' && rawName.length <= 128 ? rawName : '';
 
-  // 2. resolve (pinned definition). Unknown tools are denied and recorded without storing the raw name.
+  // resolve (pinned definition). Unknown tools are denied and recorded without storing the raw name.
   let res = name ? await deps.registry.resolve(name) : ({ kind: 'unknown' } as const);
   if (res.kind === 'unknown') {
-    await recordRequestDenied(deps.pool, p, 'TOOL_UNKNOWN', pseudonym(key, 'toolname', String(rawName).slice(0, 256)));
+    await recordRequestDenied(deps.pool, p, 'TOOL_UNKNOWN', pseudonym(pkey, 'toolname', String(rawName).slice(0, 256)));
     throw new StepDenied('TOOL_UNKNOWN');
   }
   // Drift check: an upstream whose definition changed must be quarantined before this call is allowed.
@@ -187,36 +206,84 @@ async function decide(
     await deps.registry.ensureFresh(res.tool.serverId, deps.config.driftCheckMaxAgeMs, deadline.remaining());
   } catch (e) {
     if (isDbFailure(e)) throw e;
-    await recordDenied(deps, p, res.tool, 'TOOL_UNVERIFIED', 'n/a');
-    throw new StepDenied('TOOL_UNVERIFIED', res.tool);
+    throw new StepDenied('TOOL_UNVERIFIED').withAction(await recordDenied(deps, p, res.tool, 'TOOL_UNVERIFIED'));
   }
   deadline.check();
   res = await deps.registry.resolve(name);
   if (res.kind === 'unknown') throw new StepDenied('TOOL_UNKNOWN');
   const tool = res.tool;
-  if (res.kind === 'quarantined') {
-    const id = await recordDenied(deps, p, tool, 'TOOL_QUARANTINED', 'n/a');
-    throw new StepDenied('TOOL_QUARANTINED', tool).withAction(id);
-  }
-  if (!p.allowedTools.includes(tool.gatewayName)) {
-    const id = await recordDenied(deps, p, tool, 'TOOL_NOT_PERMITTED', 'n/a');
-    throw new StepDenied('TOOL_NOT_PERMITTED', tool).withAction(id);
-  }
+  if (res.kind === 'quarantined') throw new StepDenied('TOOL_QUARANTINED').withAction(await recordDenied(deps, p, tool, 'TOOL_QUARANTINED'));
+  if (!p.allowedTools.includes(tool.gatewayName))
+    throw new StepDenied('TOOL_NOT_PERMITTED').withAction(await recordDenied(deps, p, tool, 'TOOL_NOT_PERMITTED'));
 
-  // 3. validate args against the pinned contract (strict: unknown fields rejected)
+  const write = tool.risk !== 'read';
   const contract = getContract(tool.contractId);
-  if (!contract) {
-    const id = await recordDenied(deps, p, tool, 'DECISION_ERROR', 'n/a');
-    throw new StepDenied('DECISION_ERROR', tool).withAction(id);
-  }
+  // A write tool without its dedupe and reconciliation declarations is never dispatched (ADR-0005 gate).
+  if (!contract || (write && (!tool.identityFields?.length || !tool.dedupeMode || !tool.reconciliationSpec)))
+    throw new StepDenied('DECISION_ERROR').withAction(await recordDenied(deps, p, tool, 'DECISION_ERROR'));
+
+  // validate args against the pinned contract (strict: unknown fields rejected)
   const parsed = parseArgs(contract, rawArgs);
-  if (!parsed.ok) {
-    const id = await recordDenied(deps, p, tool, 'ARGS_INVALID', 'n/a');
-    throw new StepDenied('ARGS_INVALID', tool).withAction(id);
-  }
+  if (!parsed.ok) throw new StepDenied('ARGS_INVALID').withAction(await recordDenied(deps, p, tool, 'ARGS_INVALID'));
   const args = parsed.args;
 
-  // 4. load resource facts, server-side, under this tenant's downstream credential
+  // load resource facts, server-side, under this tenant's own downstream credential
+  const target = await loadTarget(deps, p, tool);
+  if (!target) throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
+  const facts = await loadFacts(deps, contract, target, args, deadline).catch(() => undefined);
+  if (!facts || !facts.owned)
+    throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
+  const resourceRef = pseudonym(pkey, facts.kind, facts.resourceId);
+  deadline.check();
+
+  // code floors that no policy can relax
+  if (write) {
+    if (!facts.subject) throw new StepDenied('SUBJECT_UNRESOLVED').withAction(await recordDenied(deps, p, tool, 'SUBJECT_UNRESOLVED', resourceRef));
+    if (contract.preconditions && !contract.preconditions(args, facts))
+      throw new StepDenied('RESOURCE_CONFLICT').withAction(await recordDenied(deps, p, tool, 'RESOURCE_CONFLICT', resourceRef));
+  }
+  const cost = contract.cost?.(args);
+  if (cost && cost.amountMinor > (p.limits['money_per_call_minor'] ?? 0))
+    throw new StepDenied('LIMIT_EXCEEDED').withAction(await recordDenied(deps, p, tool, 'LIMIT_EXCEEDED', resourceRef));
+
+  // policy (Cedar). Evaluation error means deny.
+  const cedarArgs: Record<string, FactValue> = {};
+  for (const k of Object.keys(contract.cedarArgs)) {
+    const v = args[k];
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') cedarArgs[k] = v;
+  }
+  let decision: Decision;
+  try {
+    decision = await deps.policy.evaluate({ principal: p, tool, args: cedarArgs, facts, eventInitiated: false });
+  } catch (e) {
+    if (isDbFailure(e)) throw e;
+    decision = { effect: 'deny', code: 'POLICY_ERROR', policyVersion: 'error' };
+  }
+  deadline.check();
+
+  const actionId = randomUUID();
+  try {
+    return await tx(deps.pool, (c) =>
+      write
+        ? decideWrite(c, deps, p, tool, contract, args, facts, resourceRef, decision, cost, target, actionId, deadline)
+        : decideRead(c, p, tool, contract, args, resourceRef, decision, target, actionId, deadline),
+    );
+  } catch (e) {
+    if (e instanceof RollbackDenied) {
+      const id = await recordDenied(deps, p, tool, e.code, resourceRef, decision.policyVersion);
+      throw new StepDenied(e.code).withAction(id);
+    }
+    throw e;
+  }
+}
+
+interface Target {
+  endpoint: string;
+  credential: string;
+  accountRef: string;
+}
+
+async function loadTarget(deps: PipelineDeps, p: Principal, tool: ToolRow): Promise<Target | undefined> {
   const acct = await deps.pool.query<{ account_ref: string; credential_ref: string; endpoint: string }>(
     `SELECT da.account_ref, da.credential_ref, s.endpoint
        FROM downstream_accounts da JOIN tool_servers s ON s.id = da.server_id
@@ -224,112 +291,232 @@ async function decide(
     [p.tenantId, tool.serverId],
   );
   const a = acct.rows[0];
-  if (!a?.endpoint) {
-    const id = await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE', 'n/a');
-    throw new StepDenied('RESOURCE_UNAVAILABLE', tool).withAction(id);
-  }
-  const resourceId = contract.resourceArg ? String(args[contract.resourceArg]) : '';
-  let facts;
-  let credential: string;
+  if (!a?.endpoint) return undefined;
   try {
-    credential = await deps.secrets.get(a.credential_ref);
-    facts = await loadTicketFacts(
-      deps.connector,
-      { endpoint: a.endpoint, credential, accountRef: a.account_ref, timeoutMs: deadline.remaining() },
-      contract.upstreamName,
-      resourceId,
-      key,
-      `facts-${randomUUID()}`,
-    );
+    return { endpoint: a.endpoint, credential: await deps.secrets.get(a.credential_ref), accountRef: a.account_ref };
   } catch {
-    const id = await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE', 'n/a');
-    throw new StepDenied('RESOURCE_UNAVAILABLE', tool).withAction(id);
+    return undefined;
   }
+}
 
-  deadline.check();
+async function loadFacts(
+  deps: PipelineDeps,
+  contract: ToolContract,
+  t: Target,
+  args: Record<string, unknown>,
+  deadline: Deadline,
+): Promise<Facts | undefined> {
+  const r = await deps.connector.call({
+    endpoint: t.endpoint,
+    credential: t.credential,
+    toolName: contract.facts.readTool,
+    args: contract.facts.readArgs(args),
+    idempotencyKey: `facts-${randomUUID()}`,
+    timeoutMs: deadline.remaining(),
+  });
+  if (r.kind !== 'ok') return undefined;
+  return contract.facts.parse(r.structured, t.accountRef, args);
+}
 
-  // 5. policy
-  let decision;
-  try {
-    decision = await deps.policy.evaluate({ principal: p, tool, facts });
-  } catch {
-    const id = await recordDenied(deps, p, tool, 'POLICY_DENIED', 'n/a'); // evaluation error means deny
-    throw new StepDenied('POLICY_DENIED', tool).withAction(id);
-  }
-  deadline.check();
-  if (decision.effect === 'deny') {
-    const id = await recordDenied(deps, p, tool, decision.code, decision.policyVersion, facts.resourcePseudonym);
-    throw new StepDenied(decision.code, tool).withAction(id);
-  }
-  if (decision.effect === 'approval_required') {
-    // Phase 3 builds approvals. Until then this fails closed.
-    const id = await recordDenied(deps, p, tool, 'APPROVAL_UNSUPPORTED', decision.policyVersion, facts.resourcePseudonym);
-    throw new StepDenied('APPROVAL_UNSUPPORTED', tool).withAction(id);
-  }
+async function decideRead(
+  c: Client,
+  p: Principal,
+  tool: ToolRow,
+  contract: ToolContract,
+  args: Record<string, unknown>,
+  resourceRef: string,
+  decision: Decision,
+  target: Target,
+  actionId: string,
+  deadline: Deadline,
+): Promise<Authorized> {
+  await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
+  if (decision.effect === 'deny') throw new RollbackDenied(decision.code);
+  // A read that policy wants a human for is not supported (approvals are for writes).
+  if (decision.effect === 'approval_required') throw new RollbackDenied('APPROVAL_UNSUPPORTED');
+  const live = await lockAuthority(c, p);
+  if (live !== 'ok' && live !== 'shadow') throw new RollbackDenied(live); // shadow affects writes only
+  await insertAction(c, p, tool, actionId, 'authorized', null, decision.policyVersion, { resourceRef });
+  await appendEvent(c, p.tenantId, actionId, 'action.decided', decidedPayload(p, tool, decision.policyVersion, resourceRef, null));
+  await markDispatched(c, p, tool, actionId);
+  deadline.check(); // past the deadline: roll back the intent, the caller gets DECISION_TIMEOUT
+  return { kind: 'authorized', actionId, tool, args, endpoint: target.endpoint, credential: target.credential, upstreamName: contract.upstreamName };
+}
 
-  // 6-8. reserve budget (none for reads), then write intent. One transaction: decide, authorize, claim.
-  const actionId = randomUUID();
-  const outcome = await tx(deps.pool, async (c) => {
-    await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
-    const live = await lockAndCheckAuthority(c, p);
-    if (live !== 'ok') {
-      await insertActionRow(c, p, tool, actionId, 'denied', live, decision.policyVersion);
-      await appendEvent(c, p.tenantId, actionId, 'action.denied', deniedPayload(p, tool, live, facts.resourcePseudonym));
-      return live;
+async function decideWrite(
+  c: Client,
+  deps: PipelineDeps,
+  p: Principal,
+  tool: ToolRow,
+  contract: ToolContract,
+  args: Record<string, unknown>,
+  facts: Facts,
+  resourceRef: string,
+  decision: Decision,
+  cost: { amountMinor: number; currency: string } | undefined,
+  target: Target,
+  actionId: string,
+  deadline: Deadline,
+): Promise<Authorized | Early> {
+  await c.query(`SET LOCAL statement_timeout = ${Math.max(50, Math.floor(deadline.remaining()))}`);
+  const toolKey = `${tool.serverId}:${tool.name}`;
+
+  // 1. authority: tenant, agent, task, grant share-locked against the kill switch
+  const live = await lockAuthority(c, p);
+  if (live !== 'ok' && live !== 'shadow') throw new RollbackDenied(live);
+
+  // 2. subject: server-resolved, one pseudonym per person, share-locked against erasure
+  const subject = await resolveSubject(c, p.tenantId, facts.subject!.kind, facts.subject!.identifier, tenantKey(deps, p.tenantId, 'subject-id'), deps.keys);
+
+  // 3. identity: serialize all calls on the same (task, tool, identity); the unique index is the backstop
+  const identityKey = hmacSha256(tenantKey(deps, p.tenantId, 'identity'), jcs({ tool: toolKey, id: identityValues(tool.identityFields!, args, subject) }));
+  const fingerprint = hmacSha256(tenantKey(deps, p.tenantId, 'args'), jcs({ tool: toolKey, args: args as JsonValue }));
+  await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 1))', [`${p.tenantId}|${p.taskId}|${toolKey}|${identityKey.toString('hex')}`]);
+  // and all writes on the same resource (cross-task rule, per-resource budget creation)
+  await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 2))', [`${p.tenantId}|${resourceRef}`]);
+
+  const dek = await lockSubjectKey(c, p.tenantId, subject, deps.keys);
+  if (!dek) throw new RollbackDenied('SUBJECT_UNRESOLVED'); // erasure pending or done
+
+  const holder = (
+    await c.query<{ id: string; state: string; args_fingerprint: Buffer; generation: number }>(
+      `SELECT id, state, args_fingerprint, generation FROM actions
+        WHERE tenant_id = $1 AND task_id = $2 AND tool_key = $3 AND identity_key = $4 AND slot_held
+        ORDER BY generation DESC LIMIT 1`,
+      [p.tenantId, p.taskId, toolKey, identityKey],
+    )
+  ).rows[0];
+
+  let generation = 0;
+  let forceReason: string | null = null;
+  if (holder) {
+    if (Buffer.from(holder.args_fingerprint).equals(fingerprint)) {
+      // Same identity, same arguments: the original action stands. Nothing is dispatched.
+      await appendEvent(c, p.tenantId, holder.id, 'action.duplicate', { agent: p.agentId, task: p.taskId, state: holder.state });
+      return { kind: 'early', outcome: { kind: 'duplicate', actionId: holder.id, state: holder.state } };
     }
-    await insertActionRow(c, p, tool, actionId, 'authorized', null, decision.policyVersion);
-    await appendEvent(c, p.tenantId, actionId, 'action.decided', {
-      decision: 'permit',
+    if (holder.state !== 'succeeded' || tool.dedupeMode !== 'effect') throw new RollbackDenied('ACTION_UNRESOLVED');
+    generation = holder.generation + 1;
+    forceReason = 'differs_from_earlier';
+  }
+  if (!forceReason) {
+    const other = await c.query(
+      `SELECT 1 FROM actions WHERE tenant_id = $1 AND resource_ref = $2 AND risk <> 'read' AND task_id <> $3
+          AND state IN ('pending_approval','authorized','dispatched','succeeded','unknown','partial','compensating') LIMIT 1`,
+      [p.tenantId, resourceRef, p.taskId],
+    );
+    if (other.rowCount) forceReason = 'cross_task_resource';
+  }
+
+  // 4. effective decision: code floors can raise a permit to approval_required, never lower a deny
+  let effect = decision.effect;
+  if (effect === 'permit' && forceReason) effect = 'approval_required';
+
+  const ident: ActionIdentity = {
+    resourceRef,
+    identityKey,
+    fingerprint,
+    generation,
+    dedupeMode: tool.dedupeMode!,
+    subject,
+    forceReason,
+    argsCiphertext: seal(dek, Buffer.from(jcs(args as JsonValue), 'utf8'), `action:${actionId}`),
+  };
+
+  // 5. shadow mode (non-production only): record what would happen, dispatch nothing
+  if (live === 'shadow') {
+    const wouldBe = effect;
+    const code = decision.effect === 'deny' ? decision.code : undefined;
+    await insertAction(c, p, tool, actionId, 'denied', 'SHADOW', decision.policyVersion, ident);
+    await appendEvent(c, p.tenantId, actionId, 'action.shadow', {
+      would_be: wouldBe,
+      ...(code ? { code } : {}),
+      ...(forceReason ? { force_reason: forceReason } : {}),
       tool: tool.gatewayName,
-      tool_version: tool.version,
-      risk: tool.risk,
       policy_version: decision.policyVersion,
       agent: p.agentId,
-      initiator: p.initiatorId,
       task: p.taskId,
-      grant: p.grantId,
-      resource: facts.resourcePseudonym,
+      resource: resourceRef,
+      ...(cost ? { amount_minor: cost.amountMinor, currency: cost.currency } : {}),
     });
-    await c.query(`UPDATE actions SET state = 'dispatched' WHERE id = $1 AND state = 'authorized'`, [actionId]);
-    await appendEvent(c, p.tenantId, actionId, 'action.intent', {
-      idempotency_key: actionId,
-      tool: tool.gatewayName,
-      tool_version: tool.version,
-      server: tool.serverId,
-    });
-    deadline.check(); // past the deadline: roll back the intent, the caller gets DECISION_TIMEOUT
-    return 'ok' as const;
-  });
-  if (outcome !== 'ok') throw new StepDenied(outcome, tool).withAction(actionId);
+    return { kind: 'early', outcome: { kind: 'shadow', actionId, wouldBe, ...(code ? { code } : {}) } };
+  }
 
-  return {
-    actionId,
-    tool,
-    args,
-    endpoint: a.endpoint,
-    credential,
-    upstreamName: contract.upstreamName,
-    resourcePseudonym: facts.resourcePseudonym,
-  };
+  if (decision.effect === 'deny') throw new RollbackDenied(decision.code);
+  if (effect === 'approval_required') {
+    // Phase 3 builds approvals. Until then this fails closed and is recorded with its reason.
+    await insertAction(c, p, tool, actionId, 'denied', 'APPROVAL_UNSUPPORTED', decision.policyVersion, ident);
+    await appendEvent(c, p.tenantId, actionId, 'action.denied', {
+      ...deniedPayload(p, tool, 'APPROVAL_UNSUPPORTED', resourceRef),
+      ...(forceReason ? { force_reason: forceReason } : {}),
+    });
+    return { kind: 'early', outcome: { kind: 'denied', code: 'APPROVAL_UNSUPPORTED', actionId } };
+  }
+
+  // 6. permit: record the action, then reserve budget against it
+  await insertAction(c, p, tool, actionId, 'authorized', null, decision.policyVersion, ident);
+  if (cost) {
+    const accounts = await c.query<{ id: string }>(
+      `SELECT id FROM budget_accounts
+        WHERE tenant_id = $1 AND currency = $2 AND period_start <= now() AND period_end > now()
+          AND ((scope_type = 'tenant' AND scope_id = $1) OR (scope_type = 'agent' AND scope_id = $3)
+               OR (scope_type = 'grant' AND scope_id = $4))`,
+      [p.tenantId, cost.currency, p.agentId, p.grantId],
+    );
+    if (!accounts.rowCount) throw new RollbackDenied('BUDGET_UNCONFIGURED');
+    const ids = accounts.rows.map((r) => r.id);
+    if (facts.resourceLimit && facts.resourceLimit.currency === cost.currency) {
+      // One account per payment, across tasks. Created on first use under the resource lock.
+      const rid = `res:${resourceRef}:${cost.currency}`;
+      await c.query(
+        `INSERT INTO budget_accounts(tenant_id, id, scope_type, scope_id, currency, period_start, period_end, limit_minor)
+         VALUES ($1,$2,'resource',$3,$4,'2000-01-01','9999-01-01',$5) ON CONFLICT DO NOTHING`,
+        [p.tenantId, rid, resourceRef, cost.currency, facts.resourceLimit.amountMinor],
+      );
+      ids.push(rid);
+    }
+    const r = await c.query<{ short: string | null }>('SELECT reserve_budget($1,$2,$3,$4) AS short', [p.tenantId, actionId, ids, cost.amountMinor]);
+    if (r.rows[0]?.short) throw new RollbackDenied('BUDGET_EXCEEDED');
+  }
+  await appendEvent(c, p.tenantId, actionId, 'action.decided', {
+    ...decidedPayload(p, tool, decision.policyVersion, resourceRef, subject),
+    ...(cost ? { amount_minor: cost.amountMinor, currency: cost.currency } : {}),
+  });
+  await markDispatched(c, p, tool, actionId);
+  deadline.check();
+  return { kind: 'authorized', actionId, tool, args, endpoint: target.endpoint, credential: target.credential, upstreamName: contract.upstreamName };
 }
 
-/**
- * Take share locks on every row that can revoke authority, so a kill switch update and this claim
- * cannot interleave: either the kill commits first and we see it, or we commit first and the kill
- * applies after (the documented in-flight case).
- */
-async function lockAndCheckAuthority(c: Client, p: Principal): Promise<'ok' | 'AGENT_DISABLED' | 'GRANT_INVALID'> {
-  const r = await c.query<{ s: string }>('SELECT authority_lock($1, $2, $3, $4) AS s', [
-    p.tenantId,
-    p.agentId,
-    p.taskId,
-    p.grantId,
-  ]);
+async function lockAuthority(c: Client, p: Principal): Promise<'ok' | 'shadow' | 'AGENT_DISABLED' | 'GRANT_INVALID'> {
+  const r = await c.query<{ s: string }>('SELECT authority_lock($1, $2, $3, $4) AS s', [p.tenantId, p.agentId, p.taskId, p.grantId]);
   const s = r.rows[0]?.s;
-  if (s === 'ok' || s === 'AGENT_DISABLED' || s === 'GRANT_INVALID') return s;
+  if (s === 'ok' || s === 'shadow' || s === 'AGENT_DISABLED' || s === 'GRANT_INVALID') return s;
   return 'GRANT_INVALID';
 }
-async function insertActionRow(
+
+async function markDispatched(c: Client, p: Principal, tool: ToolRow, actionId: string): Promise<void> {
+  const u = await c.query(`UPDATE actions SET state = 'dispatched' WHERE id = $1 AND state = 'authorized'`, [actionId]);
+  if (u.rowCount !== 1) throw new Error('claim failed');
+  await appendEvent(c, p.tenantId, actionId, 'action.intent', {
+    idempotency_key: actionId,
+    tool: tool.gatewayName,
+    tool_version: tool.version,
+    server: tool.serverId,
+  });
+}
+
+interface ActionIdentity {
+  resourceRef?: string;
+  identityKey?: Buffer;
+  fingerprint?: Buffer;
+  generation?: number;
+  dedupeMode?: string;
+  subject?: string;
+  forceReason?: string | null;
+  argsCiphertext?: Buffer;
+}
+
+async function insertAction(
   c: Client,
   p: Principal,
   tool: ToolRow,
@@ -337,14 +524,33 @@ async function insertActionRow(
   state: 'authorized' | 'denied',
   denyCode: string | null,
   policyVersion: string,
+  x: ActionIdentity = {},
 ): Promise<void> {
   await c.query(
     `INSERT INTO actions(id, tenant_id, agent_id, grant_id, initiator_id, task_id, tool_definition_id, tool_key,
-                         risk, policy_version, state, deny_code)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+                         risk, policy_version, state, deny_code, resource_ref, identity_key, args_fingerprint,
+                         generation, dedupe_mode, primary_subject, force_reason, args_ciphertext)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
     [id, p.tenantId, p.agentId, p.grantId, p.initiatorId, p.taskId, tool.id, `${tool.serverId}:${tool.name}`,
-     tool.risk, policyVersion, state, denyCode],
+     tool.risk, policyVersion, state, denyCode, x.resourceRef ?? null, x.identityKey ?? null, x.fingerprint ?? null,
+     x.generation ?? 0, x.dedupeMode ?? null, x.subject ?? null, x.forceReason ?? null, x.argsCiphertext ?? null],
   );
+}
+
+function decidedPayload(p: Principal, tool: ToolRow, policyVersion: string, resource: string, subject: string | null): Record<string, JsonValue> {
+  return {
+    decision: 'permit',
+    tool: tool.gatewayName,
+    tool_version: tool.version,
+    risk: tool.risk,
+    policy_version: policyVersion,
+    agent: p.agentId,
+    initiator: p.initiatorId,
+    task: p.taskId,
+    grant: p.grantId,
+    resource,
+    ...(subject ? { subject } : {}),
+  };
 }
 
 function deniedPayload(p: Principal, tool: ToolRow, code: string, resource?: string): Record<string, string | number> {
@@ -359,55 +565,56 @@ function deniedPayload(p: Principal, tool: ToolRow, code: string, resource?: str
   };
 }
 
-/** Record a denial for a resolved tool. Returns the action id. Throws if the ledger cannot be written. */
-async function recordDenied(
-  deps: PipelineDeps,
-  p: Principal,
-  tool: ToolRow,
-  code: string,
-  policyVersion: string,
-  resource?: string,
-): Promise<string> {
+/**
+ * Record a denial for a resolved tool as its own action row. Write denials carry no identity columns,
+ * so they never hold a dedupe slot. Returns the action id. Throws if the ledger cannot be written.
+ */
+async function recordDenied(deps: PipelineDeps, p: Principal, tool: ToolRow, code: string, resource?: string, policyVersion = 'n/a'): Promise<string> {
   const id = randomUUID();
   await tx(deps.pool, async (c) => {
-    await insertActionRow(c, p, tool, id, 'denied', code, policyVersion);
-    await appendEvent(c, p.tenantId, id, 'action.denied', deniedPayload(p, tool, code, resource));
+    await c.query(
+      `INSERT INTO actions(id, tenant_id, agent_id, grant_id, initiator_id, task_id, tool_definition_id, tool_key,
+                           risk, policy_version, state, deny_code, resource_ref)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'denied',$11,$12)`,
+      [id, p.tenantId, p.agentId, p.grantId, p.initiatorId, p.taskId, tool.id, `${tool.serverId}:${tool.name}`, tool.risk, policyVersion, code, resource ?? null],
+    );
+    await appendEvent(c, p.tenantId, id, 'action.denied', { ...deniedPayload(p, tool, code, resource), risk: tool.risk });
   });
   return id;
 }
 
 async function recordRequestDenied(pool: Pool, p: Principal, code: string, toolRef: string): Promise<void> {
   await tx(pool, (c) =>
-    appendEvent(c, p.tenantId, null, 'request.denied', {
-      code,
-      tool_ref: toolRef,
-      agent: p.agentId,
-      initiator: p.initiatorId,
-      task: p.taskId,
-    }),
+    appendEvent(c, p.tenantId, null, 'request.denied', { code, tool_ref: toolRef, agent: p.agentId, initiator: p.initiatorId, task: p.taskId }),
   );
 }
 
 // ------------------------------------------------------------------------------ dispatch path
 
 /**
- * Failure classification. A read has no effect, so any failure is `failed` (nothing happened).
- * For writes (Phase 2+): before_send is proof of non-execution (`failed`), anything after send is
- * ambiguous and must be `unknown`. Never `failed`.
+ * Failure classification. `failed` must mean proven non-execution (state-machine.md).
+ * - Nothing was sent (before_send): failed.
+ * - Read tools have no effect: any failure is failed.
+ * - A write's tool error is failed only if the connector declares `explicit_rejection`; otherwise unknown.
+ * - Any timeout or transport error after send on a write: unknown. Never failed.
  */
-export function classifyFailure(risk: ToolRow['risk'], e: unknown): { state: 'failed' | 'unknown'; code: Code } {
-  const timedOut = e instanceof ConnectorError && e.timedOut;
-  if (risk === 'read') {
-    if (e instanceof ConnectorError && e.phase === 'before_send') return { state: 'failed', code: 'UPSTREAM_UNREACHABLE' };
-    return { state: 'failed', code: timedOut ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR' };
+export function classify(tool: ToolRow, r: ConnectorResult | undefined, e: unknown): { state: 'succeeded' | 'failed' | 'unknown'; code?: Code } {
+  if (r?.kind === 'ok') return { state: 'succeeded' };
+  if (r?.kind === 'tool_error') {
+    if (tool.risk === 'read') return { state: 'failed', code: 'UPSTREAM_ERROR' };
+    return tool.reconciliationSpec?.non_execution_proof.includes('explicit_rejection')
+      ? { state: 'failed', code: 'UPSTREAM_REJECTED' }
+      : { state: 'unknown', code: 'OUTCOME_UNKNOWN' };
   }
   if (e instanceof ConnectorError && e.phase === 'before_send') return { state: 'failed', code: 'UPSTREAM_UNREACHABLE' };
-  return { state: 'unknown', code: timedOut ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR' };
+  const timedOut = e instanceof ConnectorError && e.timedOut;
+  if (tool.risk === 'read') return { state: 'failed', code: timedOut ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR' };
+  return { state: 'unknown', code: 'OUTCOME_UNKNOWN' };
 }
 
 async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized): Promise<CallOutcome> {
-  let result;
-  let failure: ReturnType<typeof classifyFailure> | undefined;
+  let result: ConnectorResult | undefined;
+  let error: unknown;
   try {
     result = await deps.connector.call({
       endpoint: a.endpoint,
@@ -418,28 +625,22 @@ async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized): Promis
       timeoutMs: deps.config.dispatchTimeoutMs,
     });
   } catch (e) {
-    failure = classifyFailure(a.tool.risk, e);
+    error = e;
   }
-
-  let state: 'succeeded' | 'failed' | 'unknown';
-  let code: Code | undefined;
+  const { state, code } = classify(a.tool, result, error);
   let bytes = 0;
   let tooLarge = false;
   if (result?.kind === 'ok') {
-    state = 'succeeded';
     bytes = Buffer.byteLength(JSON.stringify([result.content, result.structured ?? null]));
     tooLarge = bytes > deps.config.maxResultBytes;
-  } else if (result?.kind === 'tool_error') {
-    state = 'failed'; // a read that errored changed nothing
-    code = 'UPSTREAM_ERROR';
-  } else {
-    state = failure!.state;
-    code = failure!.code;
   }
 
   try {
     await tx(deps.pool, async (c) => {
       await c.query(`UPDATE actions SET state = $2 WHERE id = $1 AND state = 'dispatched'`, [a.actionId, state]);
+      // Budget follows the outcome: committed on success, released on proven non-execution, held while unknown.
+      if (state === 'succeeded') await c.query('SELECT commit_reservations($1)', [a.actionId]);
+      if (state === 'failed') await c.query('SELECT release_reservations($1)', [a.actionId]);
       await appendEvent(c, p.tenantId, a.actionId, state === 'unknown' ? 'action.unknown' : 'action.outcome', {
         outcome: state,
         ...(code ? { code } : {}),
@@ -450,13 +651,14 @@ async function dispatch(deps: PipelineDeps, p: Principal, a: Authorized): Promis
   } catch (e) {
     report(deps, 'record_outcome', e);
     // The call may have succeeded but there is no evidence. Withhold the result. The action stays
-    // `dispatched` and the recovery worker (Phase 4) moves it to `unknown` and reconciles it.
+    // `dispatched`; the recovery worker (Phase 4) moves it to `unknown` and reconciles it.
     return { kind: 'failed', code: 'OUTCOME_NOT_RECORDED', actionId: a.actionId };
   }
 
-  if (state === 'succeeded') {
+  if (state === 'succeeded' && result?.kind === 'ok') {
     if (tooLarge) return { kind: 'failed', code: 'RESULT_TOO_LARGE', actionId: a.actionId };
-    return { kind: 'ok', actionId: a.actionId, content: result!.kind === 'ok' ? result!.content : [], structured: result!.kind === 'ok' ? result!.structured : undefined };
+    return { kind: 'ok', actionId: a.actionId, content: result.content, structured: result.structured };
   }
+  if (state === 'unknown') return { kind: 'unknown', actionId: a.actionId };
   return { kind: 'failed', code: code ?? 'UPSTREAM_ERROR', actionId: a.actionId };
 }

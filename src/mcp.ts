@@ -20,20 +20,35 @@ function toToolResult(o: CallOutcome) {
       _meta: { 'airlock/action-id': o.actionId },
     };
   }
-  const decision = o.kind === 'denied' ? 'deny' : 'failed';
-  const body = {
-    decision,
-    code: o.code,
-    hint: DENY_HINTS[o.code],
-    ...(o.actionId ? { action_id: o.actionId } : {}),
-  };
+  let body: Record<string, unknown>;
+  let isError = true;
+  switch (o.kind) {
+    case 'duplicate':
+      // Not an error: the same call in this task already happened (or is in progress). Nothing was re-sent.
+      isError = false;
+      body = { decision: 'duplicate', action_id: o.actionId, state: o.state, hint: 'This exact action was already requested in this task. It was not sent again.' };
+      break;
+    case 'shadow':
+      isError = false;
+      body = { decision: 'shadow', would_be: o.wouldBe, ...(o.code ? { code: o.code } : {}), action_id: o.actionId, hint: 'Shadow mode: nothing was executed.' };
+      break;
+    case 'unknown':
+      body = { decision: 'unknown', code: 'OUTCOME_UNKNOWN', hint: DENY_HINTS.OUTCOME_UNKNOWN, action_id: o.actionId };
+      break;
+    default:
+      body = {
+        decision: o.kind === 'denied' ? 'deny' : 'failed',
+        code: o.code,
+        hint: DENY_HINTS[o.code],
+        ...(o.actionId ? { action_id: o.actionId } : {}),
+      };
+  }
   return {
-    isError: true,
+    ...(isError ? { isError: true } : {}),
     content: [{ type: 'text' as const, text: JSON.stringify(body) }],
     structuredContent: body,
   };
 }
-
 /**
  * The MCP front door. Stateless (spec 2026-07-28): a fresh low-level Server per request, no session.
  * Only `tools/list` and `tools/call` are served. `tasks`, resources, prompts, sampling, elicitation

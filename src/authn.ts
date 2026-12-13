@@ -11,6 +11,8 @@ export interface Principal {
   taskId: string;
   grantId: string;
   allowedTools: readonly string[];
+  /** Numeric limits from the grant, e.g. money_per_call_minor. A missing limit means zero. */
+  limits: Readonly<Record<string, number>>;
   grantExpiresAt: Date;
 }
 
@@ -87,6 +89,7 @@ export async function loadPrincipal(pool: Pool, claims: VerifiedClaims): Promise
   try {
     const r = await pool.query<{
       allowed_tools: string[];
+      limits: Record<string, unknown>;
       expires_at: Date;
       live: boolean;
       revoked: boolean;
@@ -99,7 +102,7 @@ export async function loadPrincipal(pool: Pool, claims: VerifiedClaims): Promise
       a_status: string;
       te_status: string;
     }>(
-      `SELECT g.allowed_tools, g.expires_at, (g.expires_at > now()) AS live, (g.revoked_at IS NOT NULL) AS revoked,
+      `SELECT g.allowed_tools, g.limits, g.expires_at, (g.expires_at > now()) AS live, (g.revoked_at IS NOT NULL) AS revoked,
               g.agent_id AS g_agent, g.initiator_id AS g_init, g.task_id AS g_task,
               t.agent_id AS t_agent, t.initiator_id AS t_init, t.status AS t_status,
               a.status AS a_status, te.status AS te_status
@@ -128,6 +131,9 @@ export async function loadPrincipal(pool: Pool, claims: VerifiedClaims): Promise
     taskId: claims.taskId,
     grantId: claims.grantId,
     allowedTools: row.allowed_tools,
+    limits: Object.fromEntries(
+      Object.entries(row.limits ?? {}).filter((e): e is [string, number] => Number.isSafeInteger(e[1]) && (e[1] as number) >= 0),
+    ),
     grantExpiresAt: row.expires_at,
   };
 }

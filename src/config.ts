@@ -9,6 +9,8 @@ export interface GatewayConfig {
   tokenAudience: string;
   tokenPublicKey: Awaited<ReturnType<typeof importJWK>>;
   pseudonymMaster: Buffer;
+  /** Development stand-in for a KMS wrapping key. Production must use a KMS-backed KeyService. */
+  localWrapKey: Buffer;
   pipeline: PipelineConfig;
 }
 
@@ -34,6 +36,9 @@ export async function loadConfig(env: NodeJS.ProcessEnv = process.env): Promise<
   if (jwk.d) throw new Error('AIRLOCK_TOKEN_PUBLIC_JWK must be a public key');
   const key = Buffer.from(req(env, 'AIRLOCK_PSEUDONYM_KEY'), 'hex');
   if (key.length < 32) throw new Error('AIRLOCK_PSEUDONYM_KEY must be at least 32 bytes of hex');
+  const wrap = Buffer.from(req(env, 'AIRLOCK_LOCAL_WRAP_KEY'), 'hex');
+  if (wrap.length !== 32) throw new Error('AIRLOCK_LOCAL_WRAP_KEY must be 32 bytes of hex');
+  if (e === 'production') throw new Error('no production KeyService is configured yet; refusing to start in production');
   return {
     env: e,
     port: int(env, 'PORT', 8080),
@@ -42,6 +47,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv = process.env): Promise<
     tokenAudience: req(env, 'AIRLOCK_TOKEN_AUDIENCE'),
     tokenPublicKey: await importJWK(jwk, 'EdDSA'),
     pseudonymMaster: key,
+    localWrapKey: wrap,
     pipeline: {
       decisionDeadlineMs: int(env, 'AIRLOCK_DECISION_DEADLINE_MS', DEFAULT_CONFIG.decisionDeadlineMs),
       dispatchTimeoutMs: int(env, 'AIRLOCK_DISPATCH_TIMEOUT_MS', DEFAULT_CONFIG.dispatchTimeoutMs),
