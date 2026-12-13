@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import fc from 'fast-check';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { activatePolicy, createBudgetAccount, setAgentStatus, setTenantMode } from '../src/admin.js';
@@ -285,12 +286,14 @@ describe('budgets (A4 and friends)', () => {
     // 100 distinct payments (no dedupe), 1,000 each, against a 50,000 cap. Under heavy parallel load a
     // contended transaction can hit the statement ceiling: that is `busy` (not a policy denial), with
     // nothing dispatched, reserved or recorded, so the same call is retried and must not be deduped.
-    let busy = 0;
+    let busy = 0; // busy responses, retries included
+    let busyCalls = 0; // calls that saw at least one busy response
     const once = async (i: number) => {
       for (let attempt = 0; ; attempt++) {
         const r = await viaPipeline(capActor, 'refund_create', refund(`pay_bulk${20 + i}`, 1000));
         if (r.kind !== 'busy') return r;
         busy++;
+        if (attempt === 0) busyCalls++;
         expect(r).toEqual({ kind: 'busy', code: 'BUSY', retryAfterMs: expect.any(Number) });
         if (attempt >= 5) throw new Error('still busy after 5 retries');
         await new Promise((res) => setTimeout(res, r.retryAfterMs));
@@ -326,7 +329,9 @@ describe('budgets (A4 and friends)', () => {
     // Busy attempts left no action rows: one row per final result.
     const rows = await w.db.owner.query<{ n: number }>(`SELECT count(*)::int AS n FROM actions WHERE task_id = 'task-cap'`);
     expect(rows.rows[0]!.n).toBe(100);
-    if (busy) console.log(`A4: ${busy} busy result(s), all retried`);
+    const line = `A4: busy responses ${busy}, calls that saw busy ${busyCalls} of 100, all retried to a final result`;
+    console.log(line);
+    if (process.env['AIRLOCK_LATENCY_OUT']) appendFileSync(process.env['AIRLOCK_LATENCY_OUT'], line + '\n');
   }, 120_000);
 
   it('never lets committed + reserved exceed the limit, for any mix of concurrent amounts (property)', async () => {
