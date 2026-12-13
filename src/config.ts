@@ -53,6 +53,7 @@ export async function loadConfig(env: NodeJS.ProcessEnv = process.env): Promise<
       dispatchTimeoutMs: int(env, 'AIRLOCK_DISPATCH_TIMEOUT_MS', DEFAULT_CONFIG.dispatchTimeoutMs),
       driftCheckMaxAgeMs: int(env, 'AIRLOCK_DRIFT_CHECK_MAX_AGE_MS', DEFAULT_CONFIG.driftCheckMaxAgeMs),
       maxResultBytes: int(env, 'AIRLOCK_MAX_RESULT_BYTES', DEFAULT_CONFIG.maxResultBytes),
+      approvalTtlMs: int(env, 'AIRLOCK_APPROVAL_TTL_MS', DEFAULT_CONFIG.approvalTtlMs),
     },
   };
 }

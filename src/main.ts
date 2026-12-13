@@ -1,4 +1,6 @@
+import { Dispatcher } from './approvals.js';
 import { TokenVerifier } from './authn.js';
+import { SlackNotifier } from './slack.js';
 import { loadConfig } from './config.js';
 import { McpUpstreamConnector } from './connector.js';
 import { createPool } from './db.js';
@@ -19,7 +21,10 @@ const registry = new Registry(pool, connector, secrets);
 const log = (event: string, fields: Record<string, unknown>) =>
   process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), event, ...fields })}\n`);
 
-const handler = createGatewayHandler({
+// Slack is optional. Channels per tenant come from AIRLOCK_SLACK_CHANNELS, e.g. {"t-a":"C0123"}.
+const slackToken = process.env['AIRLOCK_SLACK_BOT_TOKEN'];
+const channels = JSON.parse(process.env['AIRLOCK_SLACK_CHANNELS'] ?? '{}') as Record<string, string>;
+const deps = {
   pool,
   registry,
   policy: new CedarPolicyEngine(pool),
@@ -28,8 +33,15 @@ const handler = createGatewayHandler({
   keys: new LocalKeyService(cfg.localWrapKey),
   pseudonymMaster: cfg.pseudonymMaster,
   config: cfg.pipeline,
-  log: (step, info) => log('pipeline_error', { step, name: info.name, code: info.code }),
-});
+  ...(slackToken
+    ? { notifier: new SlackNotifier({ botToken: slackToken, channelFor: (t) => channels[t], approvalsUrl: process.env['AIRLOCK_APPROVALS_URL'] ?? '' }) }
+    : {}),
+  log: (step: string, info: { name: string; code?: string }) => log('pipeline_error', { step, name: info.name, code: info.code }),
+};
+const handler = createGatewayHandler(deps);
+// Approved actions are re-checked and dispatched here.
+const dispatcher = new Dispatcher(deps);
+dispatcher.start(500);
 
 const server = createGatewayServer({
   handler,
@@ -42,6 +54,7 @@ server.listen(cfg.port, () => log('listening', { port: cfg.port, env: cfg.env })
 
 const stop = () => {
   log('stopping', {});
+  dispatcher.stop();
   server.close(() => void pool.end().then(() => process.exit(0)));
   setTimeout(() => process.exit(1), 10_000).unref();
 };

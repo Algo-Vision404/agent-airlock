@@ -22,6 +22,8 @@ export interface ToolRow {
   identityFields: string[] | null;
   dedupeMode: 'effect' | 'unresolved' | null;
   reconciliationSpec: ReconciliationSpec | null;
+  /** Role an approver must hold. A tool without one cannot be approved: approval_required then denies. */
+  approvalRole: string | null;
 }
 
 /** Declared per write tool at acceptance (ADR-0002, ADR-0005). */
@@ -52,10 +54,11 @@ interface Row {
   identity_fields: string[] | null;
   dedupe_mode: 'effect' | 'unresolved' | null;
   reconciliation_spec: ReconciliationSpec | null;
+  approval_role: string | null;
 }
 
 const COLS = `id, server_id, name, gateway_name, version, input_schema, description, description_hash,
-              contract_id, risk, category, status, identity_fields, dedupe_mode, reconciliation_spec`;
+              contract_id, risk, category, status, identity_fields, dedupe_mode, reconciliation_spec, approval_role`;
 
 function toTool(r: Row): ToolRow {
   return {
@@ -74,6 +77,7 @@ function toTool(r: Row): ToolRow {
     identityFields: r.identity_fields,
     dedupeMode: r.dedupe_mode,
     reconciliationSpec: r.reconciliation_spec,
+    approvalRole: r.approval_role,
   };
 }
 
@@ -246,6 +250,7 @@ export interface RegisterToolSpec {
   dedupeMode?: 'effect' | 'unresolved';
   reconciliationSpec?: ReconciliationSpec;
   recoverySpec?: Record<string, unknown>;
+  approvalRole?: string;
 }
 
 /** First registration of a tool. Performed by a human through the owner role, never by the runtime. */
@@ -254,13 +259,13 @@ export async function registerTool(ownerPool: Pool, s: RegisterToolSpec): Promis
     const r = await c.query<{ id: number }>(
       `INSERT INTO tool_definitions
          (server_id, name, gateway_name, version, input_schema, description, description_hash, contract_id,
-          risk, category, identity_fields, dedupe_mode, reconciliation_spec, recovery_spec, status,
+          risk, category, identity_fields, dedupe_mode, reconciliation_spec, recovery_spec, approval_role, status,
           accepted_by, accepted_at)
-       VALUES ($1,$2,$3,1,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'active',$14, now()) RETURNING id`,
+       VALUES ($1,$2,$3,1,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$15,'active',$14, now()) RETURNING id`,
       [
         s.serverId, s.name, s.gatewayName, s.inputSchema, s.description, s.upstreamHash, s.contractId,
         s.risk, s.category, s.identityFields ?? null, s.dedupeMode ?? null, s.reconciliationSpec ?? null,
-        s.recoverySpec ?? null, s.acceptedBy,
+        s.recoverySpec ?? null, s.acceptedBy, s.approvalRole ?? null,
       ],
     );
     await appendEvent(c, '_system', null, 'tool.accepted', {
