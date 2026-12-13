@@ -2,7 +2,7 @@
 
 Runtime authority gateway between AI agents and the tools they call.
 
-Status: **Phase 2 (authority) complete, awaiting review.** Cedar policy, argument contracts, token exchange (RFC 8693), budgets, per-task dedupe, kill switch and shadow mode. Writes run against mocks only. Actions that need human approval are denied until Phase 3.
+Status: **Phase 3 (approvals) complete, awaiting review.** Out-of-band approvals on a web page and in Slack, bound to one action, single use, expiring, re-checked before dispatch. Writes run against mocks only.
 
 ## Run it
 
@@ -16,7 +16,7 @@ pnpm smoke            # real token exchange, then reads, refunds, duplicate, app
 pnpm test             # Testcontainers starts its own Postgres
 ```
 
-The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamable HTTP). The token service listens on `127.0.0.1:8081/oauth/token`. `pnpm dev:exchange a support_lead <task-ref>` plays the trusted host and prints a gateway token. `pnpm dev:token a` signs one directly, skipping the exchange (dev only).
+The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamable HTTP). The token service listens on `127.0.0.1:8081/oauth/token`, the approver web page on `127.0.0.1:8082/approvals`. `pnpm dev:exchange a support_lead <task-ref>` plays the trusted host and prints a gateway token. `pnpm dev:token a` signs one directly, skipping the exchange (dev only).
 
 ## Design
 
@@ -40,5 +40,8 @@ The gateway listens on `127.0.0.1:8080/mcp` (MCP 2026-07-28, stateless Streamabl
 | `src/policy.ts` | Cedar schema generation, activation checks, evaluation (errors deny) |
 | `src/contracts.ts` | Strict argument contracts, server-side facts, costs, preconditions |
 | `src/sts.ts` | Token exchange (RFC 8693) and grant intersection |
+| `src/approvals.ts` | Binding hash, display snapshot, dispatcher with re-checks, status and repeat tools |
+| `src/approver.ts` | Approver service: web page and Slack interactions |
+| `src/slack.ts` | Slack message blocks, notifier, request signature verification |
 | `src/admin.ts` | Control plane: policy activation, kill switch, tenant halt, shadow mode, budgets |
 | `src/mocks/` | Mock ticketing and billing MCP servers with fault injection |
