@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@cedar-policy/cedar-wasm':
+        specifier: 4.15.0
+        version: 4.15.0
       '@modelcontextprotocol/client':
         specifier: 2.5.0
         version: 2.5.0
@@ -59,6 +62,9 @@ packages:
 
   '@balena/dockerignore@1.0.2':
     resolution: {integrity: sha512-wMue2Sy4GAVTk6Ic4tJVcnfdau+gx2EnG7S+uAEe+TWJFqE4YoWN4/H8MSLj4eYJKxGg26lZwboEniNiNwZQ6Q==}
+
+  '@cedar-policy/cedar-wasm@4.15.0':
+    resolution: {integrity: sha512-j/5dIUzaEy9MsCOGiFewmeptRTmS3lrnZSYIZlPKw6123725oLHFkIaxVSNJXkmxLNcOT/uMLYQl94RYf4i2og==}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -1441,6 +1447,8 @@ packages:
 snapshots:
 
   '@balena/dockerignore@1.0.2': {}
+
+  '@cedar-policy/cedar-wasm@4.15.0': {}
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true
