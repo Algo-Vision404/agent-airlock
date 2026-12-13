@@ -275,6 +275,38 @@ ${d.earlier ? `<h2>Earlier action (${esc(d.earlier.state)}, ${esc(d.earlier.at)}
         const list = rows.map((r) => `<li><a href="/approvals/${esc(r.id)}">${esc(r.id)}</a> needs ${esc(r.required_role)}, ${esc(r.force_reason ?? 'policy')}, expires ${esc(r.expires_at.toISOString())}</li>`).join('');
         return page(res, 200, 'Pending approvals', rows.length ? `<ul>${list}</ul>` : '<p>Nothing waiting.</p>');
       }
+      // ---- action timeline (read-only views for tenant staff; ADR-0019)
+      if (req.method === 'GET' && path === '/actions') {
+        const rows = (await o.pool.query<{ id: string; state: string; tool: string; agent_id: string; task_id: string; deny_code: string | null; needs_human: boolean; created_at: Date }>(
+          'SELECT * FROM recent_actions($1, 100)', [s.tenant])).rows;
+        const tr = rows.map((r) => `<tr><td><a href="/actions/${esc(r.id)}">${esc(r.id.slice(0, 8))}</a></td><td>${esc(r.created_at.toISOString())}</td><td>${esc(r.tool)}</td><td>${esc(r.state)}${r.deny_code ? ` (${esc(r.deny_code)})` : ''}</td><td>${esc(r.agent_id)}</td><td>${esc(r.task_id)}</td><td>${r.needs_human ? 'needs a human' : ''}</td></tr>`).join('');
+        return page(res, 200, 'Recent actions', `<p><a href="/attention">Needs attention</a> | <a href="/approvals">Pending approvals</a></p><table><tr><th>Action</th><th>Created</th><th>Tool</th><th>State</th><th>Agent</th><th>Task</th><th></th></tr>${tr}</table>`);
+      }
+      if (req.method === 'GET' && path === '/attention') {
+        const rows = (await o.pool.query<{ id: string; state: string; tool: string; agent_id: string; task_id: string; outcome_proof: string | null; updated_at: Date; reason: string }>(
+          'SELECT * FROM attention_queue($1)', [s.tenant])).rows;
+        const li = rows.map((r) => `<li><a href="/actions/${esc(r.id)}">${esc(r.id)}</a> ${esc(r.tool)}: ${esc(r.reason)} (state ${esc(r.state)}, since ${esc(r.updated_at.toISOString())})</li>`).join('');
+        return page(res, 200, 'Needs attention', rows.length ? `<ul>${li}</ul><p>See the runbook for what to do with each kind.</p>` : '<p>Nothing needs a human.</p>');
+      }
+      const ma = /^\/actions\/([0-9a-f-]{36})$/.exec(path);
+      if (req.method === 'GET' && ma && UUID.test(ma[1]!)) {
+        const sum = (await o.pool.query<{ id: string; state: string; tool: string; risk: string; agent_id: string; task_id: string; deny_code: string | null; outcome_proof: string | null; needs_human: boolean; created_at: Date; updated_at: Date; parent_action_id: string | null }>(
+          'SELECT * FROM action_summary($1, $2)', [s.tenant, ma[1]])).rows[0];
+        if (!sum) return page(res, 404, 'Not found', '');
+        const ev = (await o.pool.query<{ seq: number; recorded_at: Date; event_type: string; payload: string; action_id: string }>(
+          'SELECT * FROM action_timeline($1, $2)', [s.tenant, ma[1]])).rows;
+        const rows = ev.map((e) => `<tr><td>${e.seq}</td><td>${esc(e.recorded_at.toISOString())}</td><td>${esc(e.event_type)}${e.action_id !== sum.id ? ` (compensation <a href="/actions/${esc(e.action_id)}">${esc(e.action_id.slice(0, 8))}</a>)` : ''}</td><td><pre>${esc(JSON.stringify(JSON.parse(e.payload), null, 1))}</pre></td></tr>`).join('');
+        const head = `<table>
+<tr><th>Tool</th><td>${esc(sum.tool)} (${esc(sum.risk)})</td></tr>
+<tr><th>State</th><td>${esc(sum.state)}${sum.deny_code ? ` (${esc(sum.deny_code)})` : ''}${sum.needs_human ? ', needs a human' : ''}</td></tr>
+<tr><th>Outcome proof</th><td>${esc(sum.outcome_proof ?? '')}</td></tr>
+<tr><th>Agent / task</th><td>${esc(sum.agent_id)} / ${esc(sum.task_id)}</td></tr>
+<tr><th>Created / updated</th><td>${esc(sum.created_at.toISOString())} / ${esc(sum.updated_at.toISOString())}</td></tr>
+${sum.parent_action_id ? `<tr><th>Compensates</th><td><a href="/actions/${esc(sum.parent_action_id)}">${esc(sum.parent_action_id)}</a></td></tr>` : ''}
+</table>`;
+        return page(res, 200, `Action ${sum.id.slice(0, 8)}`, `${head}<h2>Ledger events</h2><table><tr><th>Seq</th><th>At</th><th>Event</th><th>Payload (pseudonymized)</th></tr>${rows}</table>`);
+      }
+
       const m = /^\/approvals\/([0-9a-f-]{36})(\/decision)?$/.exec(path);
       if (m && UUID.test(m[1]!)) {
         const id = m[1]!;
