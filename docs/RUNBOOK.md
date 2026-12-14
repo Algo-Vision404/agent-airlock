@@ -53,28 +53,41 @@ The same list from SQL: `SELECT * FROM attention_queue('<tenant>');`
 | `compensation failed` | A compensation ran and did not succeed. | The original effect is still in place. Fix the cause and run the compensation again, or handle it by hand in the downstream system. |
 | `email unknown` / `email failed` | The outbox could not confirm sending. A send that timed out after it left is `unknown`, never `failed`. | Check the provider for the message id (the action id). In v1 no provider is wired in: without a relay, `email_send` is not offered and is denied with `TOOL_UNAVAILABLE`. So these appear only in development. |
 
-Settling an `unknown` by hand: there is no CLI for it yet. A human-recorded outcome needs a proof
-string, and `unknown → failed` is refused by a trigger without one. Use the owner role:
+Settling an `unknown`: `settle` (never hand-written SQL). It takes downstream evidence only and records
+the operator who settled it.
 
-```sql
--- only after you have seen the downstream record yourself
-BEGIN;
-UPDATE actions SET state = 'succeeded', needs_human = false, outcome_proof = 'human:<your name>:<where you looked>'
- WHERE id = '<id>' AND state = 'unknown';
-SELECT ledger_append('<tenant>', '<id>', 'action.reconciled', '{"by":"<your name>","outcome":"succeeded","proof":"human"}');
-SELECT commit_reservations('<id>');   -- for 'failed' (proven non-execution): release_reservations('<id>')
-COMMIT;
+```sh
+# an ID token from your approver IdP, minted for the operator audience (dev: pnpm -s dev:approver-token --operator)
+export AIRLOCK_OPERATOR_ID_TOKEN=...
+docker compose run --rm --no-deps -e AIRLOCK_OPERATOR_ID_TOKEN gateway pnpm exec tsx src/cli/settle.ts <action-id>         # show the evidence
+docker compose run --rm --no-deps -e AIRLOCK_OPERATOR_ID_TOKEN gateway pnpm exec tsx src/cli/settle.ts <action-id> --yes   # settle
 ```
 
-`verify` derives the action state from `action.reconciled` events' `outcome`, so the event and the row
-must agree. The payload must be RFC 8785 canonical JSON (keys sorted, no spaces), or `verify` reports
-`payload_not_canonical` for that row forever. Doing this by hand is error-prone; a CLI is an open item.
+- **Who can settle.** You must be a registered approver of the action's tenant with the role
+  `operator`. The token is used once: get a new one for each settlement. It is read from the environment
+  or stdin, never from the command line. `-e NAME` without a value passes it without printing it.
+- **Evidence.** The CLI runs the tool's verifying read now. For refunds that is a lookup by
+  idempotency key; for ticket updates it is a read of the ticket. Nothing is sent downstream again.
+  - Found: `succeeded`, budget committed.
+  - Not found, after the in-flight horizon, for a tool whose absence proves non-execution: `failed`,
+    budget released.
+  - Anything else is refused, and the action stays `unknown` with its budget held. Refusals include an
+    unreachable downstream, absence within the horizon (the reason says how many seconds are left), a
+    ticket changed by someone else, and a tool with no verifying read.
+- **Record.** The state change, the budget, the token's single use and the `action.reconciled` event
+  (with `operator` and `proof`) commit together.
+- **If it keeps refusing.** No CLI path takes a person's word for it. If you have evidence the tool
+  cannot read, for example from a provider's dashboard, the action stays `unknown` until the tool gains
+  a read for it. That is an open item; record your finding in the incident.
 
 ## 4. Compensation
 
 ```sh
-pnpm compensate <action-id> "<operator name>"
+docker compose run --rm --no-deps gateway pnpm exec tsx src/cli/compensate.ts <action-id> "<operator name>"
 ```
+
+Not yet authenticated: the operator name is free text. Making it use the same operator sign-in as
+`settle`, and the normal pipeline, is the next item (ruling 4).
 
 - It runs the compensation declared in the tool's contract as a **new child action** (`parent_action_id`).
   The child goes through the same pipeline steps (live facts, budget, ledger) and has its own outcome.
