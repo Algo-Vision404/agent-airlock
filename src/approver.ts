@@ -12,8 +12,8 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { createLocalJWKSet, decodeJwt, jwtVerify, type JWK } from 'jose';
 import { openDisplay, type ApprovalDisplay } from './approvals.js';
+import { verifyPersonIdToken } from './idtoken.js';
 import type { KeyService } from './crypto.js';
 import type { Pool } from './db.js';
 import { APPROVE_ACTION, REJECT_ACTION, verifySlackSignature } from './slack.js';
@@ -121,41 +121,16 @@ export function createApproverServer(o: ApproverOptions): Server {
     const form = new URLSearchParams((await readBody(req)) ?? '');
     const tenant = form.get('tenant') ?? '';
     const token = form.get('id_token') ?? '';
-    let iss = '';
-    try {
-      iss = String(decodeJwt(token).iss ?? '');
-    } catch {
-      /* fall through */
-    }
-    const idp = (
-      await o.pool.query<{ issuer: string; audience: string; jwks: { keys: JWK[] } }>(
-        'SELECT issuer, audience, jwks FROM approver_idps WHERE tenant_id = $1 AND issuer = $2',
-        [tenant, iss],
-      )
-    ).rows[0];
     const refuse = (why: string) => {
       log('approver_login_refused', { reason: why });
       return page(res, 401, 'Not signed in', '<p>Sign-in failed.</p>');
     };
-    if (!idp) return refuse('unknown_issuer'); // an Airlock agent token lands here: its issuer is not an approver IdP
-    let sub: string;
-    try {
-      const { payload } = await jwtVerify(token, createLocalJWKSet(idp.jwks), {
-        issuer: idp.issuer,
-        audience: idp.audience,
-        algorithms: ['EdDSA', 'ES256', 'RS256'],
-        requiredClaims: ['exp', 'iat', 'sub'],
-        maxTokenAge: o.loginTokenMaxAgeSeconds ?? 600,
-        clockTolerance: 5,
-      });
-      sub = String(payload.sub);
-    } catch (e) {
-      return refuse((e as { code?: string }).code ?? 'invalid_token');
-    }
+    const checked = await verifyPersonIdToken(o.pool, tenant, token, 'approver_login', o.loginTokenMaxAgeSeconds ?? 600);
+    if (!checked.ok) return refuse(checked.reason);
     const who = (
       await o.pool.query<{ id: string }>(
         `SELECT id FROM approvers WHERE tenant_id = $1 AND idp_issuer = $2 AND idp_subject = $3 AND status = 'active'`,
-        [tenant, idp.issuer, sub],
+        [tenant, checked.issuer, checked.subject],
       )
     ).rows[0];
     if (!who) return refuse('not_an_approver');

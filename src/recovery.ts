@@ -203,6 +203,115 @@ export class Reconciler {
   }
 }
 
+// ------------------------------------------------------------------ operator settlement
+
+/**
+ * What the downstream says about an `unknown` action now, from the tool's verifying read only. A human
+ * settlement never sends the action again (no same-key retry) and never takes a person's word for it.
+ */
+export type SettleEvidence =
+  | { outcome: 'succeeded'; proof: 'operator_read_verified'; result?: unknown }
+  | { outcome: 'failed'; proof: 'operator_absent_after_horizon' | 'operator_fenced_after_horizon' }
+  | { outcome: 'inconclusive'; reason: string };
+
+/** A verified operator ID token (signature, issuer, audience and age checked by the caller). */
+export interface OperatorToken {
+  issuer: string;
+  subject: string;
+  jti: string;
+  expiresAt: Date;
+}
+
+export type SettleResult =
+  | { result: 'settled'; actionId: string; outcome: 'succeeded' | 'failed'; proof: string; operator: string }
+  | { result: 'refused'; actionId: string; reason: string };
+
+export class Settler {
+  constructor(private readonly deps: PipelineDeps) {}
+
+  private async load(actionId: string): Promise<ActionRow | undefined> {
+    return (await this.deps.pool.query<ActionRow>(`SELECT ${ACTION_COLS} FROM actions WHERE id = $1`, [actionId])).rows[0];
+  }
+
+  /** Read-only. The tenant is returned so the caller can check the operator token against it. */
+  async examine(actionId: string): Promise<{ tenant?: string; state?: string; evidence: SettleEvidence }> {
+    const a = await this.load(actionId);
+    if (!a) return { evidence: { outcome: 'inconclusive', reason: 'not_found' } };
+    if (a.state !== 'unknown') return { tenant: a.tenant_id, state: a.state, evidence: { outcome: 'inconclusive', reason: `state_${a.state}` } };
+    return { tenant: a.tenant_id, state: a.state, evidence: await this.evidence(a) };
+  }
+
+  private async evidence(a: ActionRow): Promise<SettleEvidence> {
+    const deps = this.deps;
+    const tool = await toolById(deps.pool, a.tool_definition_id);
+    const contract = tool && getContract(tool.contractId);
+    const spec = tool?.reconciliationSpec;
+    const key = await subjectKey(deps, a.tenant_id, a.primary_subject);
+    if (!tool || !contract || !spec || !key || !a.args_ciphertext) return { outcome: 'inconclusive', reason: 'not_reconcilable' };
+    if (!contract.verify) return { outcome: 'inconclusive', reason: 'no_verifying_read' };
+    const target = await loadTarget(deps, principalOf(a), tool);
+    if (!target) return { outcome: 'inconclusive', reason: 'target_unavailable' };
+    const args = decrypt<Record<string, unknown>>(key, a.args_ciphertext, `action:${a.id}`)!;
+    const before = decrypt<Record<string, FactValue>>(key, a.facts_ciphertext, `facts:${a.id}`) ?? {};
+    const read = (toolName: string, x: Record<string, unknown>) =>
+      deps.connector.call({ endpoint: target.endpoint, credential: target.credential, toolName, args: x, idempotencyKey: `verify-${randomUUID()}`, timeoutMs: deps.config.dispatchTimeoutMs });
+    const v = await contract.verify(read, args, before, a.id).catch(() => undefined);
+    if (!v) return { outcome: 'inconclusive', reason: 'read_inconclusive' };
+    if (v.found) return { outcome: 'succeeded', proof: 'operator_read_verified', ...(v.result !== undefined ? { result: v.result } : {}) };
+    const ageS = a.dispatched_at ? (Date.now() - a.dispatched_at.getTime()) / 1000 : Number.POSITIVE_INFINITY;
+    const horizon = spec.horizon_seconds ?? Number.POSITIVE_INFINITY;
+    const proofs = spec.non_execution_proof;
+    // Absence proves nothing while a late arrival is still possible, or if the tool does not declare it.
+    if (ageS < horizon) return { outcome: 'inconclusive', reason: `absent_within_horizon_${Math.ceil(horizon - ageS)}s_left` };
+    if (proofs.includes('fenced')) return { outcome: 'failed', proof: 'operator_fenced_after_horizon' };
+    if (proofs.includes('key_lookup_after_horizon')) return { outcome: 'failed', proof: 'operator_absent_after_horizon' };
+    return { outcome: 'inconclusive', reason: 'absence_is_not_proof_for_this_tool' };
+  }
+
+  /**
+   * Settle one `unknown` action as a named operator. The evidence is read again here, just before the
+   * write; nothing is settled without it. The operator check and the token's single use happen in the
+   * same transaction as the state change, the budget settlement and the ledger event.
+   */
+  async settle(actionId: string, op: OperatorToken): Promise<SettleResult> {
+    const refused = (reason: string): SettleResult => ({ result: 'refused', actionId, reason });
+    const a = await this.load(actionId);
+    if (!a) return refused('not_found');
+    if (a.state !== 'unknown') return refused(`state_${a.state}`);
+    const ev = await this.evidence(a);
+    if (ev.outcome === 'inconclusive') return refused(ev.reason);
+    const key = await subjectKey(this.deps, a.tenant_id, a.primary_subject);
+    try {
+      return await tx(this.deps.pool, async (c) => {
+        const operator = (await c.query<{ who: string }>('SELECT operator_begin($1,$2,$3,$4,$5,$6) AS who',
+          [a.tenant_id, op.issuer, op.subject, op.jti, op.expiresAt, 'settle'])).rows[0]!.who;
+        const cur = (await c.query<{ state: string }>('SELECT state FROM actions WHERE id = $1 FOR UPDATE', [a.id])).rows[0]?.state;
+        // A late response may have resolved it since the read; the token is then not spent (rollback).
+        if (cur !== 'unknown') throw new SettleRefused(`state_${cur}`);
+        await c.query('UPDATE actions SET outcome_proof = $2 WHERE id = $1', [a.id, ev.proof]);
+        await c.query('UPDATE actions SET state = $2, needs_human = false WHERE id = $1', [a.id, ev.outcome]);
+        if (ev.outcome === 'succeeded') {
+          if (ev.result !== undefined && key)
+            await c.query('UPDATE actions SET result_ciphertext = $2 WHERE id = $1 AND result_ciphertext IS NULL', [a.id, seal(key, Buffer.from(JSON.stringify(ev.result), 'utf8'), `result:${a.id}`)]);
+          await c.query('SELECT commit_reservations($1)', [a.id]);
+        } else {
+          await c.query('SELECT release_reservations($1)', [a.id]);
+        }
+        await appendEvent(c, a.tenant_id, a.id, 'action.reconciled', { outcome: ev.outcome, proof: ev.proof, operator, attempts: a.reconcile_attempts });
+        if (a.parent_action_id) await finishCompensation(c, a.tenant_id, a.parent_action_id, a.id, ev.outcome);
+        return { result: 'settled' as const, actionId, outcome: ev.outcome, proof: ev.proof, operator };
+      });
+    } catch (e) {
+      if (e instanceof SettleRefused) return refused(e.message);
+      const m = /NOT_AN_OPERATOR|TOKEN_REPLAYED/.exec((e as Error)?.message ?? '');
+      if (m) return refused(m[0].toLowerCase());
+      throw e;
+    }
+  }
+}
+
+class SettleRefused extends Error {}
+
 // ------------------------------------------------------------------ compensation
 
 const Mapping = z.record(z.string(), z.object({ from: z.string(), when: z.string().optional() }));

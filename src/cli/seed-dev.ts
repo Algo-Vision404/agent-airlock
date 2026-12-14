@@ -75,13 +75,14 @@ for (const n of ['a', 'b'] as const) {
 }
 for (const tenant of ['t-a', 't-b']) {
   await pool.query(
-    `INSERT INTO approver_idps(tenant_id, issuer, audience, jwks) VALUES ($1,'https://login.airlock.local','airlock-approvals',$2)
-     ON CONFLICT (tenant_id, issuer) DO UPDATE SET jwks = EXCLUDED.jwks`,
+    `INSERT INTO approver_idps(tenant_id, issuer, audience, operator_audience, jwks) VALUES ($1,'https://login.airlock.local','airlock-approvals','airlock-operator',$2)
+     ON CONFLICT (tenant_id, issuer) DO UPDATE SET jwks = EXCLUDED.jwks, operator_audience = EXCLUDED.operator_audience`,
     [tenant, { keys: [{ ...JSON.parse(need('AIRLOCK_DEV_APPROVER_IDP_PUBLIC_JWK')), kid: 'dev-approver-idp', alg: 'EdDSA' }] }],
   );
   await pool.query(
     `INSERT INTO approvers(tenant_id, id, idp_issuer, idp_subject, roles, status)
-     VALUES ($1,'dev-approver','https://login.airlock.local','approver@local',ARRAY['refund_approver'],'active') ON CONFLICT DO NOTHING`,
+     VALUES ($1,'dev-approver','https://login.airlock.local','approver@local',ARRAY['refund_approver'],'active'),
+            ($1,'dev-operator','https://login.airlock.local','operator@local',ARRAY['operator'],'active') ON CONFLICT DO NOTHING`,
     [tenant],
   );
 }

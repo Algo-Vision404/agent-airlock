@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from 'jose';
 import { Dispatcher } from '../../src/approvals.js';
 import { createApproverServer } from '../../src/approver.js';
@@ -270,8 +270,8 @@ export async function createWorld(o: WorldOptions): Promise<World> {
   // approver with the role, to prove self-approval is refused.
   const approverIdp = await generateKeyPair('EdDSA', { extractable: true });
   for (const x of [a, b]) {
-    await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, jwks) VALUES ($1,$2,$3,$4)', [
-      x.tenant, APPROVER_IDP, 'airlock-approvals', { keys: [{ ...(await exportJWK(approverIdp.publicKey)), kid: 'corp-1', alg: 'EdDSA' }] },
+    await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, operator_audience, jwks) VALUES ($1,$2,$3,$4,$5)', [
+      x.tenant, APPROVER_IDP, 'airlock-approvals', 'airlock-operator', { keys: [{ ...(await exportJWK(approverIdp.publicKey)), kid: 'corp-1', alg: 'EdDSA' }] },
     ]);
   }
   await db.owner.query(
@@ -279,7 +279,9 @@ export async function createWorld(o: WorldOptions): Promise<World> {
       ('t-a','alice',$1,'alice@corp','T1','U_ALICE',ARRAY['refund_approver'],'active'),
       ('t-a','nora',$1,'nora@corp','T1','U_NORA',ARRAY['viewer'],'active'),
       ('t-a','self',$2,'init-a','T1','U_SELF',ARRAY['refund_approver'],'active'),
-      ('t-b','bea',$1,'bea@corp','T2','U_BEA',ARRAY['refund_approver'],'active')`,
+      ('t-b','bea',$1,'bea@corp','T2','U_BEA',ARRAY['refund_approver'],'active'),
+      ('t-a','olga',$1,'olga@corp',NULL,NULL,ARRAY['operator'],'active'),
+      ('t-b','otto',$1,'otto@corp',NULL,NULL,ARRAY['operator'],'active')`,
     [APPROVER_IDP, INITIATOR_IDP],
   );
   await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, jwks) VALUES ($1,$2,$3,$4)', [
@@ -344,7 +346,7 @@ export async function createWorld(o: WorldOptions): Promise<World> {
     const now = Math.floor(Date.now() / 1000);
     const iss = subject === 'init-a' ? INITIATOR_IDP : APPROVER_IDP;
     return new SignJWT({}).setProtectedHeader({ alg: 'EdDSA', kid: 'corp-1' }).setIssuer(iss).setSubject(subject)
-      .setAudience(opts.aud ?? 'airlock-approvals').setIssuedAt(now).setExpirationTime(now + 300).sign(opts.key ?? approverIdp.privateKey);
+      .setAudience(opts.aud ?? 'airlock-approvals').setJti(randomUUID()).setIssuedAt(now).setExpirationTime(now + 300).sign(opts.key ?? approverIdp.privateKey);
   };
 
   const world: World = {
