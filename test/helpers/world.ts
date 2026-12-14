@@ -287,6 +287,11 @@ export async function createWorld(o: WorldOptions): Promise<World> {
   await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, jwks) VALUES ($1,$2,$3,$4)', [
     't-a', INITIATOR_IDP, 'airlock-approvals', { keys: [{ ...(await exportJWK(approverIdp.publicKey)), kid: 'corp-1', alg: 'EdDSA' }] },
   ]);
+  // Platform operators (restore reconciliation is deployment-wide) live in the _system tenant.
+  await db.owner.query('INSERT INTO approver_idps(tenant_id, issuer, audience, operator_audience, jwks) VALUES ($1,$2,$3,$4,$5)', [
+    '_system', APPROVER_IDP, 'airlock-approvals', 'airlock-operator', { keys: [{ ...(await exportJWK(approverIdp.publicKey)), kid: 'corp-1', alg: 'EdDSA' }] },
+  ]);
+  await db.owner.query(`INSERT INTO approvers(tenant_id, id, idp_issuer, idp_subject, roles, status) VALUES ('_system','root',$1,'root@corp',ARRAY['operator'],'active')`, [APPROVER_IDP]);
 
   for (const x of [a, b]) await activatePolicy(db.owner, x.tenant, o.policyText ?? DEFAULT_POLICY, 'policy-admin@test');
   const year = { start: new Date(Date.now() - 86_400_000), end: new Date(Date.now() + 365 * 86_400_000) };

@@ -52,9 +52,12 @@ export async function startStripeMock(key = 'sk_test_mockkey123', account = 'acc
       }
       if (req.method === 'GET' && url.pathname === '/v1/refunds') {
         const pi = url.searchParams.get('payment_intent');
+        const gte = url.searchParams.get('created[gte]');
         const after = url.searchParams.get('starting_after');
         const limit = Number(url.searchParams.get('limit') ?? 10);
-        let list = refunds.filter((r) => r.payment_intent === pi).sort((a, b) => b.created - a.created);
+        let list = refunds
+          .filter((r) => (pi === null || r.payment_intent === pi) && (gte === null || r.created >= Number(gte)))
+          .sort((a, b) => b.created - a.created);
         if (after) list = list.slice(list.findIndex((r) => r.id === after) + 1);
         return reply(200, { object: 'list', data: list.slice(0, limit), has_more: list.length > limit });
       }

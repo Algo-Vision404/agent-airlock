@@ -52,6 +52,25 @@ export interface ToolContract {
    */
   verify?: (read: (tool: string, args: Record<string, unknown>) => Promise<{ kind: string; structured?: unknown }>,
             args: Record<string, unknown>, before: Record<string, FactValue>, actionId: string) => Promise<{ found: boolean; result?: unknown } | undefined>;
+  /**
+   * Restore reconciliation (ADR-0022): every effect of this tool downstream since a time, with the action id
+   * it carries (null if it was not made by Airlock). Undefined means the list is incomplete or the
+   * downstream could not answer; reconciliation then refuses to finish.
+   */
+  listEffects?: (read: (tool: string, args: Record<string, unknown>) => Promise<{ kind: string; structured?: unknown }>,
+                 since: Date) => Promise<DownstreamEffect[] | undefined>;
+}
+
+export interface DownstreamEffect {
+  actionId: string | null;
+  /** The resource the effect is on, by the id the facts read uses (a payment id). */
+  resourceKind: string;
+  resourceId: string;
+  amountMinor?: number;
+  currency?: string;
+  /** The downstream object id (a refund id), for the report. Never written to the ledger raw. */
+  ref: string;
+  createdAt: string;
 }
 
 // ------------------------------------------------------------------ resources
@@ -149,6 +168,26 @@ refundCreate.verify = async (read, args, _before, actionId) => {
   const s = r.structured as { found?: unknown; refund?: unknown } | undefined;
   if (typeof s?.found !== 'boolean') return undefined;
   return s.found ? { found: true, result: s.refund } : { found: false };
+};
+
+const RefundListRow = z.object({
+  id: z.string(),
+  payment_id: z.string(),
+  amount_minor: z.number().int(),
+  currency: z.string(),
+  idempotency_key: z.string().nullable(),
+  created_at: z.string(),
+});
+refundCreate.listEffects = async (read, since) => {
+  const r = await read('refund_list', { created_after: since.toISOString() });
+  if (r.kind !== 'ok') return undefined;
+  const parsed = z.object({ refunds: z.array(RefundListRow) }).safeParse(r.structured);
+  if (!parsed.success) return undefined;
+  return parsed.data.refunds.map((x) => ({
+    // Only an id we could have issued counts as ours; anything else is someone else's refund.
+    actionId: x.idempotency_key && /^[0-9a-f-]{36}$/.test(x.idempotency_key) ? x.idempotency_key : null,
+    resourceKind: 'payment', resourceId: x.payment_id, amountMinor: x.amount_minor, currency: x.currency, ref: x.id, createdAt: x.created_at,
+  }));
 };
 
 const ticketStatus = z.enum(['new', 'open', 'pending', 'hold', 'solved']);

@@ -86,6 +86,16 @@ for (const tenant of ['t-a', 't-b']) {
     [tenant],
   );
 }
+// Platform operators (restore reconciliation is deployment-wide) live in the _system tenant.
+await pool.query(
+  `INSERT INTO approver_idps(tenant_id, issuer, audience, operator_audience, jwks) VALUES ('_system','https://login.airlock.local','airlock-approvals','airlock-operator',$1)
+   ON CONFLICT (tenant_id, issuer) DO UPDATE SET jwks = EXCLUDED.jwks, operator_audience = EXCLUDED.operator_audience`,
+  [{ keys: [{ ...JSON.parse(need('AIRLOCK_DEV_APPROVER_IDP_PUBLIC_JWK')), kid: 'dev-approver-idp', alg: 'EdDSA' }] }],
+);
+await pool.query(
+  `INSERT INTO approvers(tenant_id, id, idp_issuer, idp_subject, roles, status)
+   VALUES ('_system','dev-root','https://login.airlock.local','root@local',ARRAY['operator'],'active') ON CONFLICT DO NOTHING`,
+);
 await pool.query(
   `INSERT INTO tool_servers(id, kind, endpoint, credential_ref) VALUES ('ticketing','mcp',$1,'srv-ticketing'), ('billing','mcp',$2,'srv-billing'),
      ('outbox','native','native:outbox','outbox')

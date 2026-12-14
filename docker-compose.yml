@@ -77,6 +77,9 @@ services:
       AIRLOCK_ENV: development
       PORT: "8080"
       AIRLOCK_DATABASE_URL: postgres://airlock_app:${AIRLOCK_APP_DB_PASSWORD}@postgres:5432/airlock
+      # read-only: the restore fence compares signed checkpoints with the ledger (ADR-0022)
+      AIRLOCK_CHECKPOINT_DIR: /checkpoints
+    volumes: [checkpoints:/checkpoints:ro]
     ports: ["127.0.0.1:8080:8080", "127.0.0.1:9464:9464"]
     depends_on:
       seed: { condition: service_completed_successfully }

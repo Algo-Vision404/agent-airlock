@@ -16,7 +16,7 @@ import { getContract, parseArgs, type Facts, type FactValue } from './contracts.
 import { open, seal } from './crypto.js';
 import { tx, type Client, type Pool } from './db.js';
 import { appendEvent, type JsonValue } from './ledger.js';
-import { classify, dispatch, loadFacts, loadTarget, markDispatched, tenantKey, Deadline, type CallOutcome, type PipelineDeps } from './pipeline.js';
+import { classify, dispatch, loadFacts, loadTarget, markDispatched, tenantKey, writesFenced, Deadline, type CallOutcome, type PipelineDeps } from './pipeline.js';
 import { getToolById } from './registry.js';
 import type { KeyService } from './crypto.js';
 
@@ -136,7 +136,12 @@ export class Reconciler {
       deps.connector.call({ endpoint: target.endpoint, credential: target.credential, toolName, args: callArgs, idempotencyKey, timeoutMs: deps.config.dispatchTimeoutMs });
 
     // a) Same-key retry, only while the downstream still remembers the key. The downstream dedupes it.
-    if (spec.idempotency_support === 'by_key' && ageS < (spec.key_retention_seconds ?? 0)) {
+    //    It is a write: not while fenced after a restore. A verifying read (b) may still resolve it;
+    //    without one, wait for the fence to open.
+    const retryable = spec.idempotency_support === 'by_key' && ageS < (spec.key_retention_seconds ?? 0);
+    const fenced = retryable && (await writesFenced(deps.pool));
+    if (fenced && !contract.verify) return this.later(a, 'writes_fenced');
+    if (retryable && !fenced) {
       const facts: Facts = { owned: true, kind: 'ticket', resourceId: '', attrs: before };
       const upstream = contract.toUpstream ? contract.toUpstream(args, facts) : args;
       let r: ConnectorResult | undefined;
@@ -433,7 +438,8 @@ export class Compensator {
     const p = principalOf(a);
     const ok = await tx(deps.pool, async (c) => {
       const t = (await c.query<{ status: string }>('SELECT tenant_lock($1) AS status', [a.tenant_id])).rows[0];
-      if (t?.status !== 'active') return false;
+      if (t?.status !== 'active') return 'tenant_inactive';
+      if (await writesFenced(c)) return 'writes_fenced';
       const k = tenantKey(deps, a.tenant_id, 'identity');
       await c.query(
         `INSERT INTO actions(id, tenant_id, agent_id, grant_id, initiator_id, task_id, tool_definition_id, tool_key, risk, policy_version,
@@ -447,9 +453,9 @@ export class Compensator {
       await c.query('UPDATE actions SET facts_ciphertext = $2 WHERE id = $1', [childId, seal(key, Buffer.from(jcs(live.attrs as JsonValue), 'utf8'), `facts:${childId}`)]);
       await appendEvent(c, a.tenant_id, childId, 'action.decided', { decision: 'compensation', parent: a.id, by: requestedBy, tool: ctool.tool.gatewayName });
       await markDispatched(c, p, ctool.tool, childId);
-      return true;
+      return 'ok';
     });
-    if (!ok) return fail('tenant_inactive');
+    if (ok !== 'ok') return fail(ok);
     const outcome: CallOutcome = await dispatch(deps, p, {
       kind: 'authorized', actionId: childId, tool: ctool.tool,
       args: ccontract.toUpstream ? ccontract.toUpstream(valid.args, live) : valid.args,
@@ -551,6 +557,7 @@ export class OutboxWorker {
             JOIN tenants te ON te.id = a.tenant_id
            WHERE o2.status = 'held' AND o2.send_after <= now()
              AND a.state = 'succeeded' AND ag.status = 'active' AND te.status = 'active'
+             AND (SELECT write_fence_check()) = 'ok'  -- nothing is sent while fenced after a restore
            ORDER BY o2.send_after LIMIT $1 FOR UPDATE OF o2 SKIP LOCKED)
         RETURNING o.action_id, o.tenant_id, o.subject_pseudonym, o.message_ciphertext, o.status`,
       [limit],

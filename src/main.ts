@@ -7,6 +7,9 @@ import { createGatewayHandler } from './mcp.js';
 import { OutboxWorker, Reconciler } from './recovery.js';
 import { SlackNotifier } from './slack.js';
 import { createMetricsServer } from './metrics.js';
+import { createPublicKey } from 'node:crypto';
+import { FileCheckpointStore } from './checkpoints.js';
+import { runFenceChecks } from './fence.js';
 
 const cfg = await loadConfig();
 
@@ -60,6 +63,20 @@ const server = createGatewayServer({
     log('auth_failure', { reason });
   },
 });
+
+// Restore fence (ADR-0022): check before serving, then periodically. Writes are also checked against the
+// cluster identity inside every write transaction; this persists that and adds the checkpoint detector.
+const cpDir = process.env['AIRLOCK_CHECKPOINT_DIR'];
+const cpPem = process.env['AIRLOCK_CHECKPOINT_PUBLIC_PEM'];
+const checkpoints = cpDir && cpPem ? { store: new FileCheckpointStore(cpDir), publicKey: createPublicKey(cpPem.replace(/\\n/g, '\n')) } : undefined;
+if (!checkpoints) log('checkpoint_fence_disabled', { reason: 'AIRLOCK_CHECKPOINT_DIR or AIRLOCK_CHECKPOINT_PUBLIC_PEM not set' });
+const fenceCheck = async () => {
+  const findings = await runFenceChecks(pool, 'gateway', checkpoints);
+  if (findings.length) log('writes_fenced', { findings });
+};
+await fenceCheck().catch((e) => log('fence_check_error', { name: (e as Error).name }));
+const fenceTimer = setInterval(() => void fenceCheck().catch((e) => log('fence_check_error', { name: (e as Error).name })), 30_000);
+fenceTimer.unref();
 
 server.listen(cfg.port, () => log('listening', { port: cfg.port, env: cfg.env }));
 // Metrics on their own port. Not authenticated: expose it only on an internal network.

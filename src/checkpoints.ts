@@ -88,6 +88,48 @@ function message(c: Checkpoint): Buffer {
   return Buffer.from(jcs({ tenant: c.tenant, seq: c.seq, hash: c.hash, at: c.at, key_id: c.key_id }), 'utf8');
 }
 
+export async function signCheckpoint(signer: CheckpointSigner, c: Checkpoint): Promise<SignedCheckpoint> {
+  return { ...c, sig: (await signer.sign(message(c))).toString('base64url') };
+}
+
+/** True if the checkpoint carries a valid signature by this key. */
+export function checkpointValid(c: SignedCheckpoint, publicKey: KeyObject): boolean {
+  const { sig, ...body } = c;
+  try {
+    return edVerify(null, message(body), publicKey, Buffer.from(sig, 'base64url'));
+  } catch {
+    return false;
+  }
+}
+
+/** A `ledger.restored` event: restore reconciliation acknowledging checkpoints of a lost branch (ADR-0022). */
+export interface RestoreAck {
+  seq: number;
+  recordedAt: string;
+  lostCheckpointSeq: number;
+  operator: string;
+}
+
+export async function restoreAcks(pool: Pool, tenant: string): Promise<RestoreAck[]> {
+  const r = await pool.query<{ seq: number; at: string; payload: string }>(
+    `SELECT seq, ledger_ts(recorded_at) AS at, payload FROM ledger_events WHERE tenant_id = $1 AND event_type = 'ledger.restored' ORDER BY seq`,
+    [tenant],
+  );
+  return r.rows.map((x) => {
+    const p = JSON.parse(x.payload) as { lost_checkpoint_seq?: number; operator?: string };
+    return { seq: Number(x.seq), recordedAt: x.at, lostCheckpointSeq: Number(p.lost_checkpoint_seq ?? -1), operator: String(p.operator ?? '') };
+  });
+}
+
+/**
+ * The acknowledgement covering a checkpoint, if any: the checkpoint was signed before the acknowledgement
+ * and is not beyond the lost checkpoint it names. Later checkpoints are never covered, so an
+ * acknowledgement cannot hide a rewrite that happens after it.
+ */
+export function acknowledgedBy(c: SignedCheckpoint, acks: RestoreAck[]): RestoreAck | undefined {
+  return acks.find((a) => c.at <= a.recordedAt && c.seq <= a.lostCheckpointSeq);
+}
+
 /**
  * Read every tenant's head (as the signer role), sign it and store it. The store is the record of
  * checkpoints; writing one into the ledger would move the head it just signed.
@@ -101,7 +143,7 @@ export async function publishCheckpoints(signerPool: Pool, signer: CheckpointSig
     const prev = (await store.list(h.tenant_id)).at(-1);
     if (prev && prev.seq === h.last_seq) continue; // nothing new since the last one
     const c: Checkpoint = { tenant: h.tenant_id, seq: h.last_seq, hash: Buffer.from(h.last_hash).toString('hex'), at: h.at, key_id: signer.keyId };
-    const sc: SignedCheckpoint = { ...c, sig: (await signer.sign(message(c))).toString('base64url') };
+    const sc = await signCheckpoint(signer, c);
     await store.append(sc);
     out.push(sc);
   }
@@ -114,6 +156,8 @@ export interface LedgerReport {
   events: number;
   chain: { ok: boolean; failure?: VerifyFailure };
   checkpoints: { count: number; latest_seq: number | null; problems: string[] };
+  /** Restores acknowledged in this chain (ledger.restored), with how many lost-branch checkpoints each covers. */
+  restores: { seq: number; at: string; operator: string; lost_checkpoints: number }[];
   /** Events after the newest checkpoint: protected only by the chain until the next checkpoint. */
   unanchored_events: number;
   projections: { checked: number; mismatches: { action: string; state: string; ledger_implies: string }[] };
@@ -141,6 +185,8 @@ function impliedState(type: string, p: Record<string, unknown>): string | undefi
     case 'action.outcome':
     case 'action.reconciled':
       return typeof p['outcome'] === 'string' ? (p['outcome'] as string) : undefined;
+    case 'action.recovered':
+      return 'succeeded';
     case 'compensation.started':
       return 'compensating';
     case 'compensation.completed':
@@ -158,27 +204,31 @@ function impliedState(type: string, p: Record<string, unknown>): string | undefi
  */
 export async function verifyTenant(verifierPool: Pool, tenant: string, publicKey: KeyObject, store: CheckpointStore): Promise<LedgerReport> {
   const problems: string[] = [];
-  const cps = await store.list(tenant);
-  for (const c of cps) {
-    const { sig, ...body } = c;
-    const valid = (() => {
-      try {
-        return edVerify(null, message(body), publicKey, Buffer.from(sig, 'base64url'));
-      } catch {
-        return false;
-      }
-    })();
-    if (!valid) problems.push(`checkpoint seq ${c.seq}: bad signature`);
+  const all = await store.list(tenant);
+  for (const c of all) {
+    if (!checkpointValid(c, publicKey)) problems.push(`checkpoint seq ${c.seq}: bad signature`);
     if (c.tenant !== tenant) problems.push(`checkpoint seq ${c.seq}: wrong tenant`);
   }
+  // Checkpoints of a lost branch, acknowledged by restore reconciliation, are reported, not compared.
+  const acks = await restoreAcks(verifierPool, tenant);
+  const rows = await verifierPool.query<{ seq: number; hash: Buffer; event_type: string; action_id: string | null; payload: string }>(
+    'SELECT seq, hash, event_type, action_id, payload FROM ledger_events WHERE tenant_id = $1 ORDER BY seq', [tenant]);
+  const bySeq = new Map(rows.rows.map((r) => [r.seq, r]));
+  const matches = (c: SignedCheckpoint) => {
+    const r = bySeq.get(c.seq);
+    return !!r && Buffer.from(r.hash).toString('hex') === c.hash;
+  };
+  const lost = new Map<number, number>(); // ack seq -> lost checkpoints it covers
+  const cps = all.filter((c) => {
+    const ack = !matches(c) ? acknowledgedBy(c, acks) : undefined;
+    if (ack) lost.set(ack.seq, (lost.get(ack.seq) ?? 0) + 1);
+    return !ack;
+  });
   for (let i = 1; i < cps.length; i++) if (cps[i]!.seq < cps[i - 1]!.seq) problems.push(`checkpoint seq ${cps[i]!.seq}: goes backwards`);
   const latest = cps.at(-1);
 
   // chain, plus each checkpoint's hash at its sequence
   const chain = await verifyChain(verifierPool, tenant, latest ? { seq: latest.seq, hash: Buffer.from(latest.hash, 'hex') } : undefined);
-  const rows = await verifierPool.query<{ seq: number; hash: Buffer; event_type: string; action_id: string | null; payload: string }>(
-    'SELECT seq, hash, event_type, action_id, payload FROM ledger_events WHERE tenant_id = $1 ORDER BY seq', [tenant]);
-  const bySeq = new Map(rows.rows.map((r) => [r.seq, r]));
   for (const c of cps) {
     const r = bySeq.get(c.seq);
     if (!r) problems.push(`checkpoint seq ${c.seq}: no such ledger event (rows deleted or chain rewritten)`);
@@ -208,6 +258,7 @@ export async function verifyTenant(verifierPool: Pool, tenant: string, publicKey
     events,
     chain: chain.ok ? { ok: true } : { ok: false, ...(chain.failure ? { failure: chain.failure } : {}) },
     checkpoints: { count: cps.length, latest_seq: latest?.seq ?? null, problems },
+    restores: acks.map((a) => ({ seq: a.seq, at: a.recordedAt, operator: a.operator, lost_checkpoints: lost.get(a.seq) ?? 0 })),
     unanchored_events: latest ? Math.max(0, events - latest.seq) : events,
     projections: { checked, mismatches },
   };

@@ -27,6 +27,7 @@ export interface MockRefund {
   amount_minor: number;
   currency: string;
   idempotency_key: string | undefined;
+  created_at?: string;
 }
 
 export interface MockBilling extends MockBase {
@@ -81,6 +82,21 @@ export async function startMockBilling(opts: { port?: number; host?: string } = 
         },
       );
       server.registerTool(
+        'refund_list',
+        {
+          description: 'Refunds of this account created at or after a time, with the idempotency key each was made with.',
+          inputSchema: z.object({ created_after: z.string() }),
+        },
+        async ({ created_after }) => {
+          const c = ctx();
+          const since = Date.parse(created_after);
+          if (!Number.isFinite(since)) return { isError: true, content: [{ type: 'text', text: 'bad time' }] };
+          const mine = refunds.filter((r) => payments.get(r.payment_id)?.account === c.account && Date.parse(r.created_at ?? '') >= since);
+          const out = { refunds: mine.map((r) => ({ id: r.id, payment_id: r.payment_id, amount_minor: r.amount_minor, currency: r.currency, idempotency_key: r.idempotency_key ?? null, created_at: r.created_at })) };
+          return { content: [{ type: 'text', text: JSON.stringify(out) }], structuredContent: out };
+        },
+      );
+      server.registerTool(
         'refund_create',
         {
           description: 'Refund part or all of a payment.',
@@ -124,10 +140,11 @@ export async function startMockBilling(opts: { port?: number; host?: string } = 
             amount_minor,
             currency,
             idempotency_key: c.idempotencyKey,
+            created_at: new Date().toISOString(),
           };
           refunds.push(r);
           if (c.idempotencyKey) byKey.set(c.idempotencyKey, r);
-          const { idempotency_key: _k, ...out } = r;
+          const { idempotency_key: _k, created_at: _t, ...out } = r;
           return { content: [{ type: 'text' as const, text: JSON.stringify(out) }], structuredContent: out };
   }
   return { ...base, payments, refunds };

@@ -10,7 +10,7 @@ import { open, seal } from './crypto.js';
 import { localStatementTimeout, tx, type Client } from './db.js';
 import { appendEvent, type JsonValue } from './ledger.js';
 import {
-  dispatch, handleToolCall, lockAuthority, loadFacts, loadTarget, tenantKey, Deadline,
+  dispatch, handleToolCall, lockAuthority, loadFacts, loadTarget, tenantKey, writesFenced, Deadline,
   type Authorized, type CallOutcome, type Code, type PipelineDeps,
 } from './pipeline.js';
 import type { ToolRow } from './registry.js';
@@ -190,6 +190,9 @@ export class Dispatcher {
 
   /** Expire stale approvals, then dispatch up to `limit` approved actions. Returns the outcomes. */
   async runOnce(limit = 20): Promise<{ actionId: string; outcome: CallOutcome }[]> {
+    // Fenced after a restore: touch nothing. Expiring or re-checking approved actions now would hide what
+    // happened to them in the lost window; restore reconciliation decides (ADR-0022).
+    if (await writesFenced(this.deps.pool)) return [];
     await this.deps.pool.query('SELECT expire_approvals()');
     const rows = await this.deps.pool.query<ApprovedRow>(
       `SELECT a.id, a.tenant_id, a.agent_id, a.grant_id, a.initiator_id, a.task_id, a.tool_definition_id, a.primary_subject,
@@ -275,7 +278,8 @@ export class Dispatcher {
 
       const claimed = await tx(deps.pool, async (c) => {
         await c.query(`SET LOCAL statement_timeout = ${localStatementTimeout(deps.pool, deadline.remaining())}`);
-        const live = await lockAuthority(c, p);
+        const live = await lockAuthority(c, p, { write: true });
+        if (live === 'WRITES_FENCED') return 'FENCED' as const;
         if (live !== 'ok') return live === 'shadow' ? 'AGENT_DISABLED' : live;
         const a = await c.query(`SELECT 1 FROM actions WHERE id = $1 AND state = 'authorized' AND authorized_until > now() FOR UPDATE`, [r.id]);
         if (!a.rowCount) return 'GONE' as const; // someone else claimed it, or it expired
@@ -303,6 +307,8 @@ export class Dispatcher {
         return 'ok' as const;
       });
       if (claimed === 'GONE') return { kind: 'denied', code: 'APPROVAL_STALE', actionId: r.id };
+      // Fenced after a restore: leave the action as it is; restore reconciliation decides what happened.
+      if (claimed === 'FENCED') return { kind: 'denied', code: 'WRITES_FENCED', actionId: r.id };
       if (claimed !== 'ok') return fail(claimed);
 
       const authorized: Authorized = {

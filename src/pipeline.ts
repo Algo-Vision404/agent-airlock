@@ -103,6 +103,8 @@ export const DENY_HINTS = {
   OUTCOME_NOT_RECORDED: 'The request was sent, but its result could not be recorded. Do not retry; check the action status.',
   RESULT_TOO_LARGE: 'The result is larger than this gateway returns.',
   TOOL_UNAVAILABLE: 'This tool is not available in this deployment. Nothing was executed.',
+  WRITES_FENCED: 'Changes are paused after a database restore until an operator has reconciled it. Nothing was executed.',
+  RESTORED: 'This request was open when the database was restored, and was closed by restore reconciliation. Nothing was executed; request it again if it is still needed.',
   BUSY: 'The gateway is busy. Nothing was executed and nothing was recorded against this request. Retry after a short wait.',
 } as const;
 export type Code = keyof typeof DENY_HINTS;
@@ -314,6 +316,10 @@ async function decide(
   // load resource facts, server-side, under this tenant's own downstream credential
   const target = await loadTarget(deps, p, tool);
   if (!target) throw new StepDenied('RESOURCE_UNAVAILABLE').withAction(await recordDenied(deps, p, tool, 'RESOURCE_UNAVAILABLE'));
+  // Fenced after a restore: say so before reading facts the lost window may have changed. Read in the
+  // same query as the target (no extra round trip); the check in the intent transaction is authoritative.
+  if (write && target.fenced)
+    throw new StepDenied('WRITES_FENCED').withAction(await recordDenied(deps, p, tool, 'WRITES_FENCED'));
   // The active policy is read in parallel with the facts (it is still read fresh for this call).
   const policyRow = deps.policy.preload?.(p.tenantId);
   policyRow?.catch(() => {}); // a failure surfaces when it is awaited in evaluate
@@ -375,11 +381,13 @@ export interface Target {
   endpoint: string;
   credential: string;
   accountRef: string;
+  /** Writes are fenced after a restore (read with the target, for an early answer). */
+  fenced?: boolean;
 }
 
 export async function loadTarget(deps: PipelineDeps, p: Principal, tool: Pick<ToolRow, 'serverId'>): Promise<Target | undefined> {
-  const acct = await deps.pool.query<{ account_ref: string; credential_ref: string; endpoint: string }>(
-    `SELECT da.account_ref, da.credential_ref, s.endpoint
+  const acct = await deps.pool.query<{ account_ref: string; credential_ref: string; endpoint: string; fence: string }>(
+    `SELECT da.account_ref, da.credential_ref, s.endpoint, write_fence_check() AS fence
        FROM downstream_accounts da JOIN tool_servers s ON s.id = da.server_id
       WHERE da.tenant_id = $1 AND da.server_id = $2`,
     [p.tenantId, tool.serverId],
@@ -387,7 +395,7 @@ export async function loadTarget(deps: PipelineDeps, p: Principal, tool: Pick<To
   const a = acct.rows[0];
   if (!a?.endpoint) return undefined;
   try {
-    return { endpoint: a.endpoint, credential: await deps.secrets.get(a.credential_ref), accountRef: a.account_ref };
+    return { endpoint: a.endpoint, credential: await deps.secrets.get(a.credential_ref), accountRef: a.account_ref, fenced: a.fence !== 'ok' };
   } catch {
     return undefined;
   }
@@ -458,8 +466,8 @@ async function decideWrite(
 ): Promise<Authorized | Early> {
   const toolKey = `${tool.serverId}:${tool.name}`;
 
-  // 1. authority: tenant, agent, task, grant share-locked against the kill switch
-  const live = await lockAuthority(c, p);
+  // 1. authority: tenant, agent, task, grant share-locked against the kill switch; the restore fence
+  const live = await lockAuthority(c, p, { write: true });
   if (live !== 'ok' && live !== 'shadow') throw new RollbackDenied(live);
 
   // 2. subject: server-resolved, one pseudonym per person, share-locked against erasure
@@ -617,11 +625,25 @@ async function decideWrite(
   };
 }
 
-export async function lockAuthority(c: Client, p: Principal): Promise<'ok' | 'shadow' | 'AGENT_DISABLED' | 'GRANT_INVALID'> {
-  const r = await c.query<{ s: string }>('SELECT authority_lock($1, $2, $3, $4) AS s', [p.tenantId, p.agentId, p.taskId, p.grantId]);
+/**
+ * Share-lock tenant, agent, task and grant against the kill switch. For anything that can write
+ * downstream (`write`), also check the restore fence in the same statement (ADR-0022): after a restore
+ * the database may not know about effects that happened, so writes wait for restore reconciliation.
+ */
+export async function lockAuthority(c: Client, p: Principal, opts: { write?: boolean } = {}): Promise<'ok' | 'shadow' | 'AGENT_DISABLED' | 'GRANT_INVALID' | 'WRITES_FENCED'> {
+  const r = await c.query<{ s: string; f: string }>(
+    opts.write ? 'SELECT authority_lock($1, $2, $3, $4) AS s, write_fence_check() AS f' : `SELECT authority_lock($1, $2, $3, $4) AS s, 'ok' AS f`,
+    [p.tenantId, p.agentId, p.taskId, p.grantId],
+  );
   const s = r.rows[0]?.s;
+  if (r.rows[0]?.f !== 'ok') return 'WRITES_FENCED';
   if (s === 'ok' || s === 'shadow' || s === 'AGENT_DISABLED' || s === 'GRANT_INVALID') return s;
   return 'GRANT_INVALID';
+}
+
+/** The restore fence alone, for downstream-writing paths that do not run lockAuthority. */
+export async function writesFenced(c: Client | Pool): Promise<boolean> {
+  return (await c.query<{ f: string }>('SELECT write_fence_check() AS f')).rows[0]?.f !== 'ok';
 }
 
 export async function markDispatched(c: Client, p: Principal, tool: ToolRow, actionId: string): Promise<void> {

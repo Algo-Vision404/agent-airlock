@@ -27,6 +27,7 @@ export const STRIPE_TOOLS: UpstreamTool[] = [
     inputSchema: { type: 'object', properties: { payment_id: { type: 'string' }, amount_minor: { type: 'integer' }, currency: { type: 'string' }, reason: { type: 'string' } }, required: ['payment_id', 'amount_minor', 'currency', 'reason'] },
   },
   { name: 'refund_lookup', description: 'Find the refund created with an idempotency key.', inputSchema: { type: 'object', properties: { payment_id: { type: 'string' }, idempotency_key: { type: 'string' } }, required: ['payment_id', 'idempotency_key'] } },
+  { name: 'refund_list', description: 'Refunds created at or after a time, with the Airlock action id each carries.', inputSchema: { type: 'object', properties: { created_after: { type: 'string' } }, required: ['created_after'] } },
 ];
 
 export interface StripeOptions {
@@ -113,6 +114,28 @@ export class StripeConnector implements Connector {
           after = list.data.at(-1)!.id;
         }
         return rejected({ error: 'too_many_refunds' }); // cannot tell: the reconciler keeps waiting
+      }
+      case 'refund_list': {
+        // Restore reconciliation (ADR-0022): every refund since a time. A refund made by Airlock carries
+        // metadata[airlock_action_id]; one without it is reported too (a person must look at it).
+        const since = Math.floor(Date.parse(String(a['created_after'] ?? '')) / 1000);
+        if (!Number.isFinite(since)) return rejected({ error: 'invalid_time' });
+        const refunds: Record<string, unknown>[] = [];
+        let after = '';
+        for (let page = 0; page < 50; page++) {
+          const r = await get(`/v1/refunds?created[gte]=${since}&limit=100${after ? `&starting_after=${after}` : ''}`);
+          if (r.status >= 500) throw new ConnectorError('after_send', `stripe ${r.status}`);
+          if (r.status !== 200) return rejected({ error: `http_${r.status}` });
+          const list = r.body as { data: { id: string; amount: number; currency: string; status: string; payment_intent: string; created: number; metadata?: Record<string, string> }[]; has_more: boolean };
+          for (const x of list.data) {
+            if (x.status === 'failed' || x.status === 'canceled') continue; // no money moved
+            refunds.push({ id: x.id, payment_id: x.payment_intent, amount_minor: x.amount, currency: x.currency.toUpperCase(),
+                           idempotency_key: x.metadata?.['airlock_action_id'] ?? null, created_at: new Date(x.created * 1000).toISOString() });
+          }
+          if (!list.has_more || !list.data.length) return ok({ refunds });
+          after = list.data.at(-1)!.id;
+        }
+        return rejected({ error: 'too_many_refunds' }); // incomplete: restore reconciliation refuses to finish
       }
       default:
         return rejected({ error: 'unknown_tool' });
