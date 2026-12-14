@@ -126,7 +126,10 @@ State these plainly to users.
 15. **Event-initiated volume.** Forced approvals stop a ticket spammer from moving money or sending email, but can flood approvers.
 13. **Erasure covers our side only.** Downstream systems keep their own copies.
 16. **Capacity is limited, and overload is visible to agents.** One gateway process saturated at about 42 calls/s on a laptop; three reached 60–64 (ADR-0020). Each tenant's ledger head and each shared budget row is a serialization point. Past saturation, calls return `busy` before dispatch (nothing recorded, safe to retry). After dispatch, a call whose outcome could not be recorded is left for the reconciler. Both are safe, but agents must handle `busy`, and a caller that never retries loses work.
-17. **A restore from backup forgets actions that really happened.** Dedupe cannot see actions dispatched after the restore point. The gateway must stay stopped until that window is reconciled by hand (runbook section 8).
+17. **A restore from backup forgets actions that really happened.** Writes are fenced automatically after a restore or failover, and stay fenced until a platform operator runs restore reconciliation (ADR-0022, runbook section 8). That recovers lost refunds from the downstream, so the same refund again needs approval. Limits:
+    - Ticket updates and email cannot be enumerated in v1, so they are reported, not recovered.
+    - A logical restore into the same cluster is caught only through checkpoints, so a lost window shorter than the checkpoint interval goes unnoticed.
+    - Recovered actions do not count against agent or tenant budgets.
 
 ## 7. Mapping to the required adversarial tests
 

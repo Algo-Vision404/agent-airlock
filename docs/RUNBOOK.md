@@ -154,16 +154,39 @@ Postgres is the system of record (actions, budgets, ledger). Back it up with the
 (continuous WAL archiving gives point-in-time recovery). Checkpoints live outside the database and are
 not part of the backup, which is the point.
 
-After a restore to an earlier point in time:
+After any restore or failover, writes are fenced automatically (ADR-0022). Agents get `WRITES_FENCED`;
+the dispatcher, the outbox and same-key retries pause; reads keep working. The fence is raised when the
+Postgres cluster identity or timeline changed (immediately, on the first write) or when signed checkpoints
+are ahead of the ledger (gateway start, then every 30 s). The `_system` ledger records
+`system.writes_fenced` with the reason.
 
-1. Keep the gateway **stopped**. Actions dispatched after the restore point really happened downstream,
-   but the database no longer knows about them. If agents call now, dedupe cannot see the lost actions,
-   and the same refund could be sent twice.
-2. Run `verify`. Checkpoints newer than the restored head will be reported as beyond the head. Note the
-   last checkpoint sequence: everything after the restore point up to it is lost from the ledger.
-3. Reconcile the lost window against the downstream systems by hand (Stripe: refunds with metadata
-   `airlock_action_id` created after the restore time). There is no tool for this yet.
-4. Only then start the gateway.
+To reconcile and resume, as a platform operator (role `operator` in the `_system` tenant):
+
+```sh
+export AIRLOCK_OPERATOR_ID_TOKEN=...   # dev: pnpm -s dev:approver-token --operator root@local
+docker compose run --rm --no-deps -e AIRLOCK_OPERATOR_ID_TOKEN gateway pnpm exec tsx src/cli/restore-reconcile.ts           # plan
+docker compose run --rm --no-deps -e AIRLOCK_OPERATOR_ID_TOKEN gateway pnpm exec tsx src/cli/restore-reconcile.ts --yes     # apply, open the fence
+```
+
+1. Read the plan.
+   - `blockers` must be empty. Expect `wait_Ns` right after the fence (the in-flight horizon, 120 s for
+     refunds). `effects_incomplete` or `target_unavailable` means a downstream could not list its
+     effects: fix that first.
+   - `found` lists actions open here that happened downstream. They will be settled.
+   - `lost` lists effects from the lost window. They will be recorded, so the same write again needs
+     approval.
+   - `closed_but_found` will be flagged for you.
+   - `foreign` lists effects not made by Airlock.
+   - `not_enumerable` lists tools whose lost-window effects cannot be listed (ticket updates, email). Check
+     those systems by hand if the window matters.
+2. Pass `--since <backup time minus a margin>` if you know when the backup was taken. By default the
+   window starts one hour before the newest event the database had.
+3. Apply with `--yes`. Each token is used once: get a new one for each run.
+4. Run `verify`. A restore that lost checkpointed events shows under `restores` with your name, and those
+   checkpoints are no longer reported as problems.
+5. Look at `/attention` for anything flagged.
+
+Each token is single use. Dry runs do not spend it.
 
 ## 9. Capacity and the measured latency
 
